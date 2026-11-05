@@ -28,6 +28,7 @@ import json
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
@@ -77,10 +78,21 @@ def _params_from_body(body: dict[str, Any]) -> GenerateParams:
 class _ServeState:
     """Shared server state: one engine, a concurrency cap, request bookkeeping."""
 
-    def __init__(self, session: _AnySession, model_name: str, max_concurrency: int) -> None:
+    def __init__(
+        self,
+        session: _AnySession,
+        model_name: str,
+        max_concurrency: int,
+        *,
+        per_request_slots: bool = True,
+    ) -> None:
         self.session = session
         self.model_name = model_name
         self.slots = threading.BoundedSemaphore(max_concurrency)
+        # Engines that batch internally (encoder) provide their own
+        # backpressure through the queued future; a per-request slot cap would
+        # throttle arrivals below the batch size and defeat batching.
+        self.per_request_slots = per_request_slots
 
 
 def _sse_chunks(state: _ServeState, kind: str, prompt: str, body: dict[str, Any]) -> Iterator[str]:
@@ -188,12 +200,50 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/v1/chat/completions":
                 self._chat_completion(body)
                 return
+            if self.path == "/v1/classify":
+                self._classify(body)
+                return
         except Exception as error:  # noqa: BLE001 - convert to HTTP error
             self._send_error(500, f"{type(error).__name__}: {error}")
             return
         self._send_error(404, f"not found: {self.path}")
 
     # ── endpoint bodies ─────────────────────────────────────────────────────
+
+    def _classify(self, body: dict[str, Any]) -> None:
+        inputs = body.get("input")
+        if not (isinstance(inputs, str) or isinstance(inputs, list)):
+            self._send_error(400, "'input' must be a string or a list of strings")
+            return
+        if isinstance(inputs, list) and any(not isinstance(item, str) for item in inputs):
+            self._send_error(400, "'input' list entries must be strings")
+            return
+        gate = self.state.slots if self.state.per_request_slots else nullcontext()
+        with gate:
+            try:
+                outputs = self.state.session.classify(inputs)
+            except ValueError as error:
+                self._send_error(400, str(error))
+                return
+            except Exception as error:  # noqa: BLE001 - convert to HTTP error
+                self._send_error(500, f"{type(error).__name__}: {error}")
+                return
+        entries = list(inputs) if isinstance(inputs, list) else [inputs]
+        prompt_tokens = 0
+        data = []
+        for index, (rows, _text) in enumerate(zip(outputs, entries)):
+            prompt_tokens += len(rows)
+            data.append({"index": index, "object": "pooling", "data": rows})
+        self._send_json(
+            {
+                "id": f"pool-{uuid.uuid4().hex[:24]}",
+                "object": "list",
+                "created": int(time.time()),
+                "model": self.state.model_name,
+                "data": data,
+                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+            }
+        )
 
     def _completion(self, body: dict[str, Any]) -> None:
         prompt = body.get("prompt")
@@ -322,6 +372,33 @@ def _fleet_session(
     )
 
 
+def _encoder_session(
+    axon_path: Path,
+    *,
+    checkpoint_dir: Path | str | None,
+    dtype: str | None,
+    device: str | None = None,
+    max_batch_size: int | None = None,
+    max_batch_wait_ms: int | None = None,
+) -> Any:
+    """Build the batched encoder engine over an inference-profile artifact."""
+    from .encoder import EncoderSession
+    from .loading import default_checkpoint_dir
+
+    path = Path(axon_path)
+    checkpoint = (
+        Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
+    )
+    return EncoderSession.from_axon(
+        path,
+        checkpoint_dir=checkpoint,
+        dtype=dtype or "bfloat16",
+        device=device or "cpu",
+        max_batch_size=max_batch_size or 8,
+        max_batch_wait_s=(max_batch_wait_ms or 20) / 1000.0,
+    )
+
+
 def serve(
     axon_path: Path | str,
     *,
@@ -338,6 +415,8 @@ def serve(
     num_kvcache_blocks: int | None = None,
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
+    max_batch_size: int | None = None,
+    max_batch_wait_ms: int | None = None,
 ) -> None:
     """Load the model and block serving requests (Ctrl+C to stop).
 
@@ -365,6 +444,21 @@ def serve(
             pool_memory_fraction=pool_memory_fraction,
             kv_kernel=kv_kernel,
         )
+    elif engine == "encoder":
+        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None:
+            raise ValueError(
+                "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
+                "--pool-memory-fraction / --kv-kernel apply to the fleet engine; "
+                "the encoder engine batches plain forwards and has no KV pool"
+            )
+        session = _encoder_session(
+            Path(axon_path),
+            checkpoint_dir=checkpoint_dir,
+            dtype=dtype,
+            device=device,
+            max_batch_size=max_batch_size,
+            max_batch_wait_ms=max_batch_wait_ms,
+        )
     elif engine == "session":
         if device is not None:
             raise ValueError(
@@ -391,10 +485,15 @@ def serve(
         )
     else:
         raise ValueError(
-            f"unknown engine {engine!r}: expected 'session' or 'fleet'"
+            f"unknown engine {engine!r}: expected 'session', 'fleet' or 'encoder'"
         )
     model_name = Path(axon_path).stem
-    state = _ServeState(session, model_name, max_concurrency=max(1, int(max_concurrency)))
+    state = _ServeState(
+        session,
+        model_name,
+        max_concurrency=max(1, int(max_concurrency)),
+        per_request_slots=(engine != "encoder"),
+    )
 
     handler = type("_BoundHandler", (_Handler,), {"state": state})
     httpd = ThreadingHTTPServer((host, port), handler)
@@ -415,9 +514,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--axon", required=True, help="Path to a materialized .axon model file")
     parser.add_argument(
         "--engine",
-        choices=("session", "fleet"),
+        choices=("session", "fleet", "encoder"),
         default="session",
-        help="session: per-request decode shim; fleet: continuous batching over the paged artifact",
+        help="session: per-request decode shim; fleet: continuous batching over the paged artifact; "
+        "encoder: batched token-classification forwards (POST /v1/classify)",
     )
     parser.add_argument("--checkpoint", default=None, help="HF checkpoint dir (default: models/<family>)")
     parser.add_argument("--host", default="127.0.0.1")
@@ -430,6 +530,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
     parser.add_argument("--pool-memory-fraction", type=float, default=None, help="fleet: fraction of the device's recommended memory for weights + KV pool (default 0.6)")
     parser.add_argument("--kv-kernel", choices=["torch", "metal"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size)")
+    parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
+    parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")
     parser.add_argument("--no-warm-compile", action="store_true")
     args = parser.parse_args(argv)
     serve(
@@ -447,6 +549,8 @@ def main(argv: list[str] | None = None) -> None:
         num_kvcache_blocks=args.num_kvcache_blocks,
         pool_memory_fraction=args.pool_memory_fraction,
         kv_kernel=args.kv_kernel,
+        max_batch_size=args.max_batch_size,
+        max_batch_wait_ms=args.max_batch_wait_ms,
     )
 
 
