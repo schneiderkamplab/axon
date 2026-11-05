@@ -223,3 +223,71 @@ Backend note: these numbers are torch-MPS. On MLX the shim reaches
 75 tok/s solo / 113 tok/s at four streams — the fleet is torch-only until
 the deferred `__mlx_paged_attention` kernel lands, at which point batching
 and the backend win compound.
+
+## CUDA-graph decode capture (default on CUDA, `--enforce-eager` to disable)
+
+On CUDA the eager decode step is dispatch-bound, not math-bound: profiling
+(`scripts/profile_fleet_step.py`, Qwen3-0.6B fp16, RTX 2080 Ti) measured
+~2597 CUDA kernel launches per decode step at batch 1 (~93 per layer),
+~11.4 ms/step inside `cudaLaunchKernel` alone against ~8–10 ms of actual GPU
+work — the GPU idles ~75% of the step waiting on the CPU to dispatch. The
+fix is the one vLLM ships: capture the whole decode step — the generated
+model forward plus `compute_logits` — as a CUDA graph and replay it per
+step. Implemented in `server/fleet/engine/cudagraphs.py`
+(`DecodeGraphCache`), wired into the runner's decode branch; prefill always
+stays eager (varlen shapes are unbounded).
+
+Why capture is possible at all: every per-step dynamic is a device tensor.
+`input_ids`/`positions`/`slot_mapping`/`context_lens`/`block_tables` are
+copied into static buffers before each replay, and the paged decode mask
+(`k_index < lens`) tolerates an over-max `context_lens_max`, so the one
+host-side scalar in the contract is baked at capture time to the bucket
+bound while real per-row lengths stay live in the `context_lens` tensor.
+Graphs are bucketed by (batch bucket ∈ {1,2,4,8,16,32,…}, block-table width
+bucket ∈ {1,2,4,8,16,…} blocks) with an LRU cap (8); the pool carries one
+extra physical block the block manager never allocates, and batch-padded
+rows park their KV writes and table entries there (`context_lens=1` keeps
+their attention finite; their logits rows are sliced off before sampling).
+Capture warms up on the live step's values — the KV store is idempotent
+(same token, same slot, same k/v), so capturing mid-generation is safe. Any
+capture/replay failure disables the cache permanently with one loud line
+and the engine degrades to the eager path. Non-CUDA devices (MPS/CPU) run
+eager unchanged — this is a torch-runtime capability gate in the runner,
+not a backend branch.
+
+Feasibility probe (`scripts/probe_cudagraph_decode.py`): replay is
+bitwise-identical to an eager run on the same padded shapes; argmax matches
+the unpadded eager twin at every checkpoint; the 300-token greedy stream
+was identical to eager. Same-process steady measurements (Qwen3-0.6B fp16,
+greedy, RTX 2080 Ti):
+
+| measurement                              | eager        | captured     |
+|------------------------------------------|-------------:|-------------:|
+| run_model CPU wall, batch 1              | 30.5 ms/step | 0.56 ms/step |
+| raw replay floor (GPU work, batch 1)     | —            | 10.35 ms     |
+| engine loop solo (64-tok gen)            | 31 tok/s     | 99 tok/s     |
+| engine loop, 16 concurrent               | ~            | 586 tok/s    |
+| HTTP `/v1/completions`, 128 tok, c=1     | 31 tok/s     | 98 tok/s     |
+| HTTP c=4 / c=8 / c=16                    | 107/216/371  | 260/379/471  |
+
+(vLLM 0.33 on the same card/model: 282/930/1612/2679 tok/s at c=1/4/8/16 —
+capture closes ~two-thirds of the solo gap; the rest is GPU-side kernel
+count, see below.)
+
+- The captured graph still EXECUTES ~2600 tiny kernels per replay
+  (~4–10 µs device-side each): the GPU floor is 10.35 ms at batch 1 and
+  ~25 ms at batch 16. Capture cured the CPU dispatch disease; the remaining
+  one is kernel count, which is the fused decode-attention kernel's job
+  (the CUDA analog of `--kv-kernel metal` — the `metal_decode_paged_sdpa`
+  precedent maps onto a `__triton_*`-family intrinsic for CUDA). That, not
+  more capture machinery, is the next step-loop lever.
+- Greedy streams can diverge from eager past near-ties: bucket padding
+  widens the masked softmax (ctx 12 runs SDPA over 256 columns), a
+  ~0.02–0.03 logit perturbation that flips argmax when the eager top-2
+  margin is smaller (measured flip at margin 0.0156; both continuations
+  coherent). Same class as vLLM's own cudagraph batch-padding behavior;
+  `--enforce-eager` restores bit-exact eager semantics.
+- First request at a new bucket pays one ~0.36 s capture; long-lived
+  servers amortize it instantly. Startup prewarm of common buckets is a
+  known follow-up.
+

@@ -329,6 +329,7 @@ def _fleet_session(
     num_kvcache_blocks: int | None = None,
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
+    enforce_eager: bool | None = None,
 ) -> "FleetSession":
     """Build the continuous-batching engine over a serving-profile artifact."""
     from .engine import Session as _Session
@@ -367,6 +368,8 @@ def _fleet_session(
         sizing["pool_memory_fraction"] = pool_memory_fraction
     if kv_kernel is not None:
         sizing["kv_kernel"] = kv_kernel
+    if enforce_eager is not None:
+        sizing["enforce_eager"] = enforce_eager
     return FleetSession(
         model, model_config=model_config, tokenizer=tokenizer, device=target_device, **sizing
     )
@@ -415,6 +418,7 @@ def serve(
     num_kvcache_blocks: int | None = None,
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
+    enforce_eager: bool | None = None,
     max_batch_size: int | None = None,
     max_batch_wait_ms: int | None = None,
 ) -> None:
@@ -443,12 +447,14 @@ def serve(
             num_kvcache_blocks=num_kvcache_blocks,
             pool_memory_fraction=pool_memory_fraction,
             kv_kernel=kv_kernel,
+            enforce_eager=enforce_eager,
         )
     elif engine == "encoder":
-        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None:
+        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or enforce_eager is not None:
             raise ValueError(
                 "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
-                "--pool-memory-fraction / --kv-kernel apply to the fleet engine; "
+                "--pool-memory-fraction / --kv-kernel / --enforce-eager apply to "
+                "the fleet engine; "
                 "the encoder engine batches plain forwards and has no KV pool"
             )
         session = _encoder_session(
@@ -468,12 +474,13 @@ def serve(
         fleet_only = (
             max_model_len is not None or max_num_seqs is not None
             or num_kvcache_blocks is not None or pool_memory_fraction is not None
-            or kv_kernel is not None
+            or kv_kernel is not None or enforce_eager is not None
         )
         if fleet_only:
             raise ValueError(
                 "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
-                "--pool-memory-fraction / --kv-kernel apply to the fleet engine; the session "
+                "--pool-memory-fraction / --kv-kernel / --enforce-eager apply to "
+                "the fleet engine; the session "
                 "engine keeps a per-request cache and has no pool"
             )
         session = Session.from_axon(
@@ -530,6 +537,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
     parser.add_argument("--pool-memory-fraction", type=float, default=None, help="fleet: fraction of the device's recommended memory for weights + KV pool (default 0.6)")
     parser.add_argument("--kv-kernel", choices=["torch", "metal"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size)")
+    parser.add_argument("--enforce-eager", action="store_true", help="fleet: disable decode-step CUDA-graph capture (eager decode path)")
     parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
     parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")
     parser.add_argument("--no-warm-compile", action="store_true")
@@ -549,6 +557,7 @@ def main(argv: list[str] | None = None) -> None:
         num_kvcache_blocks=args.num_kvcache_blocks,
         pool_memory_fraction=args.pool_memory_fraction,
         kv_kernel=args.kv_kernel,
+        enforce_eager=args.enforce_eager or None,
         max_batch_size=args.max_batch_size,
         max_batch_wait_ms=args.max_batch_wait_ms,
     )

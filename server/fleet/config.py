@@ -42,7 +42,7 @@ class Config:
     max_num_seqs: int = 512
     max_model_len: int = 4096
     tensor_parallel_size: int = 1  # reserved; v1 runs TP=1
-    enforce_eager: bool = True     # CUDA-graph capture is upstream-only for now
+    enforce_eager: bool = False    # False: decode-step CUDA-graph capture on CUDA (engine/cudagraphs.py)
     hf_config: ModelConfigView | None = None
     eos: int = -1
     kvcache_block_size: int = 256

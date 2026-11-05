@@ -10,8 +10,8 @@
 # - the pool is sized from ``config.num_kvcache_blocks``; -1 sizes from the
 #   device's recommended memory minus resident weights (the upstream
 #   max_model_len x max_num_seqs worst case asks hundreds of GiB on laptops)
-# - CUDA-graph capture dropped for now (eager path always; enforce_eager
-#   stays a config field for when capture returns)
+# - CUDA-graph capture of the decode step (bucketed, engine/cudagraphs.py);
+#   prefill always eager; ``enforce_eager`` keeps the pure-eager path
 # - warmup forward dropped (it exists upstream to size CUDA memory)
 # - DIVERGENCE FIX: prefill sampling gathers each sequence's LAST scheduled
 #   row. Upstream feeds the full [N, V] logits to the sampler with [B]
@@ -27,6 +27,7 @@ import torch
 from ..config import Config
 from ..layers.sampler import Sampler
 from ..utils.context import get_context, reset_context, set_context
+from .cudagraphs import DecodeGraphCache
 from .sequence import Sequence
 
 __all__ = ["ModelRunner"]
@@ -72,7 +73,20 @@ class ModelRunner:
                 "(the Metal decode kernel is Apple-silicon only)"
             )
         self.sampler = Sampler()
+        # Decode-step CUDA-graph capture: a torch-RUNTIME capability gated on
+        # device support, not a backend branch (see engine/cudagraphs.py).
+        # ``enforce_eager`` or a non-CUDA device keeps the eager step.
+        self.capture_decode = self.device.type == "cuda" and not self.enforce_eager
+        self.scratch_block: int | None = None
+        self.decode_graphs: "DecodeGraphCache | None" = None
         self.allocate_kv_cache()
+        if self.capture_decode:
+            self.decode_graphs = DecodeGraphCache(self)
+            print(
+                "fleet: decode CUDA-graph capture enabled "
+                "(batch buckets 1..512, width buckets 1..64 blocks; "
+                "prefill stays eager; enforce_eager=True disables)"
+            )
 
     # ── pool ────────────────────────────────────────────────────────────────
 
@@ -106,10 +120,16 @@ class ModelRunner:
                 hf_config.num_hidden_layers, num_kv_heads, head_dim
             )
         assert config.num_kvcache_blocks > 0
+        # One extra physical block when decode graphs are enabled: padded
+        # rows' slot writes and block-table entries point at it. The block
+        # manager manages exactly num_kvcache_blocks ids, so it can never
+        # hand the scratch block to a real sequence.
+        extra = 1 if self.capture_decode else 0
+        self.scratch_block = config.num_kvcache_blocks if extra else None
         self.kv_cache = torch.empty(
             2,
             hf_config.num_hidden_layers,
-            config.num_kvcache_blocks,
+            config.num_kvcache_blocks + extra,
             self.block_size,
             num_kv_heads,
             head_dim,
@@ -336,20 +356,22 @@ class ModelRunner:
     def run_model(
         self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool
     ) -> Any:
-        # CUDA-graph capture is upstream-only for now; eager always.
         # The Axon serving artifact takes ``positions`` by keyword (its forward
         # forwards extra named inputs), and its graph contract is [B, S]:
         # prefill packs all scheduled rows into one [1, N] view, decode is
         # [num_seqs, 1].
         if is_prefill:
+            # Varlen shapes are unbounded: prefill always runs eager.
             input_ids = input_ids.view(1, -1)
             positions = positions.view(1, -1)
-        else:
-            input_ids = input_ids.unsqueeze(-1)
-            positions = positions.unsqueeze(-1)
-        # Packed logits rows for the flat sample_rows indexing: [B, S, V]
-        # from the artifact flattens to [N, V]; already-flat [N, V] mock
-        # output is a no-op.
+            logits = self.model.compute_logits(self.model(input_ids, positions=positions))
+            return logits.reshape(-1, logits.shape[-1])
+        input_ids = input_ids.unsqueeze(-1)
+        positions = positions.unsqueeze(-1)
+        if self.decode_graphs is not None:
+            # Bucketed CUDA-graph replay of model+compute_logits; falls back
+            # to eager permanently if capture/replay ever fails.
+            return self.decode_graphs.run(input_ids, positions)
         logits = self.model.compute_logits(self.model(input_ids, positions=positions))
         return logits.reshape(-1, logits.shape[-1])
 
