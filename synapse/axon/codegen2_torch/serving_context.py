@@ -43,6 +43,11 @@ class Context:
     # callers that bypass the engine).
     cu_seqlens_q_host: list[int] | None = None
     cu_seqlens_k_host: list[int] | None = None
+    # Upper bound, not necessarily the exact max. Kernels must treat it as a
+    # gather-capacity hint and keep per-row masking against ``context_lens``
+    # authoritative: bucketed CUDA-graph capture bakes a bucketed bound into
+    # captured work and replays it with live ``context_lens``. See
+    # :func:`decode_paged_sdpa` for the full tolerance contract.
     context_lens_max: int | None = None
 
 

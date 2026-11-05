@@ -266,6 +266,23 @@ def decode_paged_sdpa(
     fallback: the pool is block-addressed (store and read must agree on one
     scheme), so a missing table is a contract violation, not a mode.
 
+    Tolerance contract (binding on every decode-kernel implementation —
+    the composed path, the Metal kernel, any future fused kernel): inputs
+    may over-declare, and per-row masking against ``context_lens`` is the
+    only authority on what is live.
+
+    * ``block_tables`` rows may be padded with ``-1`` beyond a row's real
+      blocks; padded slots gather block-0 garbage and are masked.
+    * ``context_lens_max`` may be any upper bound on the true per-step max
+      (the engine derives it host-side once per step; when absent this
+      kernel recomputes it). Runtime strategies rely on this: bucketed
+      CUDA-graph capture bakes a bucketed upper bound into captured work
+      and replays it with live ``context_lens``, so extra gathered columns
+      are dead work, never a correctness risk.
+
+    Fused kernels must keep the per-row mask authoritative and must not
+    assume ``context_lens_max`` is exact.
+
     Returns the merged output ``[B, num_heads * head_dim]``.
     """
     device = q.device
@@ -630,6 +647,11 @@ def paged_attention(
     (:func:`metal_decode_paged_sdpa`, mps-only, loud raises when
     unavailable). Prefill always runs the composed varlen path — the Metal
     kernel is decode-only.
+
+    Whatever the accelerator, decode kernels must preserve the over-declared
+    inputs tolerance documented in :func:`decode_paged_sdpa` (padded block
+    tables, upper-bound ``context_lens_max``): bucketed CUDA-graph capture
+    leans on it.
 
     With ``block_tables`` in the context this is paged addressing; the tables
     are required — the pool is block-addressed on both the store and the read
