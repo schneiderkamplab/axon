@@ -314,6 +314,24 @@ def _backend_intrinsic_enabled(enabled: frozenset[str], name: str) -> bool:
     return name in enabled
 
 
+# Neutral fused ops are graph-level op vocabulary, not backend intrinsics:
+# the rewrite passes below introduce them from typed structure, and each
+# target's codegen lowers them (as the plain decomposition at minimum). A
+# target must declare exactly the ops its codegen implements — a target that
+# has not declared an op must never receive it, because every backend has to
+# lower every op it is given. Entries are populated together with the codegen
+# support, never ahead of it.
+_NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {}
+
+_FUSED_ADD_RMSNORM_OP = "_fused_add_rmsnorm"
+
+
+def _neutral_fused_op_enabled(target: str | None, op: str) -> bool:
+    if target is None:
+        return False
+    return op in _NEUTRAL_FUSED_OPS_BY_TARGET.get(target, frozenset())
+
+
 def _is_atomic_operand(operand: GraphOperand) -> bool:
     return isinstance(operand, GraphValueRef | GraphLiteral | GraphPath)
 
@@ -5866,6 +5884,296 @@ def _rewrite_torch_rmsnorm_scaled_intrinsics(graph: GraphProgram) -> GraphProgra
             )
             new_modules.append(replace(module, nodes=(new_node,)))
             changed = True
+        else:
+            new_modules.append(module)
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rmsnorm_callee_scalar_operands(
+    noscale_module: GraphModule | None,
+) -> tuple[GraphOperand, GraphOperand] | None:
+    """The ``(eps, cast_float)`` operands of a canonical ``NN.rmsnorm_noscale`` body.
+
+    Returns ``None`` unless the module is a single ``_rmsnorm`` node with at
+    least four inputs. The scalars must also be carriable to a caller module:
+    literals, or references to free/global symbols (resolved the same way the
+    callee body itself resolves them). References to callee parameters would
+    dangle in the caller, so such sites stay unfused.
+    """
+    if noscale_module is None or len(noscale_module.nodes) != 1:
+        return None
+    node = noscale_module.nodes[0]
+    if node.op.name != "_rmsnorm" or len(node.inputs) < 4:
+        return None
+    callee_params = {value.name for value in noscale_module.inputs}
+
+    def carriable(operand: GraphOperand) -> bool:
+        if isinstance(operand, GraphLiteral):
+            return True
+        return isinstance(operand, GraphValueRef) and operand.name not in callee_params
+
+    eps, cast_float = node.inputs[1], node.inputs[3]
+    if not carriable(eps) or not carriable(cast_float):
+        return None
+    return eps, cast_float
+
+
+def _fused_add_rmsnorm_node(
+    add_node: GraphNode,
+    *,
+    normed_value: GraphValue,
+    weight_operand: GraphOperand,
+    eps: GraphOperand,
+    cast_float: GraphOperand,
+) -> GraphNode:
+    """Build the fused node replacing ``add_node``.
+
+    It keeps the add node's id and position and carries BOTH original outputs
+    — the scaled-rmsnorm result first, then the sum — so every existing
+    consumer stays valid without reference rewiring.
+    """
+    sum_value = add_node.outputs[0]
+    return GraphNode(
+        id=add_node.id,
+        op=GraphOp(_FUSED_ADD_RMSNORM_OP),
+        inputs=(*add_node.inputs, weight_operand, eps, cast_float),
+        attrs={},
+        outputs=(normed_value, sum_value),
+        source_module=add_node.source_module,
+        type_expr=TypeTuple(tuple(value.type_expr for value in (normed_value, sum_value))),
+        dims=None,
+    )
+
+
+def _fused_add_rmsnorm_from_norm_call(
+    add_node: GraphNode,
+    norm_node: GraphNode,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+) -> GraphNode | None:
+    """Fused node for ``add -> NN.rmsnorm(...)`` with a canonical callee body.
+
+    The callee must still have the builtin shape (``NN.rmsnorm`` =
+    rmsnorm_noscale call + ``Params.param_scale``, the noscale body a single
+    ``_rmsnorm`` node); anything else is left for the per-backend
+    decomposition. The weight operand must be a parameter path — computed
+    scales stay unfused.
+    """
+    if len(add_node.inputs) != 2 or len(add_node.outputs) != 1:
+        return None
+    if len(norm_node.inputs) != 2 or len(norm_node.outputs) != 1:
+        return None
+    sum_value = add_node.outputs[0]
+    x_operand: GraphOperand | None = None
+    weight_operand: GraphOperand | None = None
+    for operand in norm_node.inputs:
+        if isinstance(operand, GraphValueRef) and operand.name == sum_value.name:
+            if x_operand is not None:
+                return None
+            x_operand = operand
+        elif weight_operand is None and isinstance(operand, GraphPath):
+            weight_operand = operand
+        else:
+            return None
+    if x_operand is None or weight_operand is None:
+        return None
+    rms_module = modules_by_name.get(norm_node.op.name)
+    if rms_module is None or len(rms_module.nodes) != 2 or len(rms_module.inputs) != 2:
+        return None
+    noscale_call, param_scale_node = rms_module.nodes
+    if param_scale_node.op.name != "Params.param_scale" or len(param_scale_node.inputs) != 2:
+        return None
+    if not (
+        noscale_call.op.name == "NN.rmsnorm_noscale"
+        or noscale_call.op.name.startswith("NN.rmsnorm_noscale__")
+    ) or len(noscale_call.inputs) != 1 or len(noscale_call.outputs) != 1:
+        return None
+    if not isinstance(noscale_call.inputs[0], GraphValueRef):
+        return None
+    if noscale_call.inputs[0].name != rms_module.inputs[0].name:
+        return None
+    if not isinstance(param_scale_node.inputs[0], GraphValueRef):
+        return None
+    if param_scale_node.inputs[0].name != noscale_call.outputs[0].name:
+        return None
+    if not isinstance(param_scale_node.inputs[1], GraphValueRef):
+        return None
+    if param_scale_node.inputs[1].name != rms_module.inputs[1].name:
+        return None
+    scalars = _rmsnorm_callee_scalar_operands(modules_by_name.get(noscale_call.op.name))
+    if scalars is None:
+        return None
+    eps, cast_float = scalars
+    return _fused_add_rmsnorm_node(
+        add_node,
+        normed_value=norm_node.outputs[0],
+        weight_operand=weight_operand,
+        eps=eps,
+        cast_float=cast_float,
+    )
+
+
+def _fused_add_rmsnorm_from_inlined_chain(
+    add_node: GraphNode,
+    norm_node: GraphNode,
+    scale_node: GraphNode,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+) -> GraphNode | None:
+    """Fused node for the inlined shape ``add -> _rmsnorm -> Params.param_scale``.
+
+    The optimizer inlines single-callsite/small rmsnorm modules into their
+    caller, which leaves the same computation as a local three-node chain.
+    Here the eps/cast operands are module-local, so any operand form is
+    carriable; the noscale-call variant still goes through the callee-body
+    extraction (its operands live in the callee).
+    """
+    if len(add_node.inputs) != 2 or len(add_node.outputs) != 1:
+        return None
+    if len(norm_node.outputs) != 1:
+        return None
+    if len(scale_node.inputs) != 2 or len(scale_node.outputs) != 1:
+        return None
+    sum_value = add_node.outputs[0]
+    if not isinstance(norm_node.inputs[0], GraphValueRef):
+        return None
+    if norm_node.inputs[0].name != sum_value.name:
+        return None
+    if not isinstance(scale_node.inputs[0], GraphValueRef):
+        return None
+    if scale_node.inputs[0].name != norm_node.outputs[0].name:
+        return None
+    if not isinstance(scale_node.inputs[1], GraphPath):
+        return None
+    if norm_node.op.name == "_rmsnorm":
+        if len(norm_node.inputs) < 4:
+            return None
+        eps, cast_float = norm_node.inputs[1], norm_node.inputs[3]
+    elif norm_node.op.name == "NN.rmsnorm_noscale" or norm_node.op.name.startswith(
+        "NN.rmsnorm_noscale__"
+    ):
+        if len(norm_node.inputs) != 1:
+            return None
+        scalars = _rmsnorm_callee_scalar_operands(modules_by_name.get(norm_node.op.name))
+        if scalars is None:
+            return None
+        eps, cast_float = scalars
+    else:
+        return None
+    return _fused_add_rmsnorm_node(
+        add_node,
+        normed_value=scale_node.outputs[0],
+        weight_operand=scale_node.inputs[1],
+        eps=eps,
+        cast_float=cast_float,
+    )
+
+
+def _rewrite_neutral_fused_add_rmsnorm(graph: GraphProgram, *, target: str | None) -> GraphProgram:
+    """Fuse ``sum = x + residual`` + ``NN.rmsnorm(sum)`` into ``_fused_add_rmsnorm``.
+
+    Neutral fused-op pass: matches the typed structure of a binary add whose
+    value feeds a scaled rmsnorm in the same module, and replaces the add node
+    with a single multi-output ``_fused_add_rmsnorm`` node. Two shapes match:
+    the ``NN.rmsnorm`` call (callee body verified canonical) and the
+    inlined ``_rmsnorm``/``Params.param_scale`` chain the optimizer leaves
+    behind for single-callsite modules. Fires only for targets that declare
+    the op (``_NEUTRAL_FUSED_OPS_BY_TARGET``); every unmatched site keeps its
+    decomposition so any backend can lower it.
+    """
+    if not _neutral_fused_op_enabled(target, _FUSED_ADD_RMSNORM_OP):
+        return graph
+    modules_by_name = {module.name: module for module in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        node_positions = {node.id: index for index, node in enumerate(module.nodes)}
+        consumers: dict[str, list[GraphNode]] = {}
+        for node in module.nodes:
+            for operand in node.inputs:
+                if isinstance(operand, GraphValueRef):
+                    consumers.setdefault(operand.name, []).append(node)
+        consumed_ids: set[str] = set()
+        new_nodes: list[GraphNode] = []
+        module_changed = False
+        for node in module.nodes:
+            if node.id in consumed_ids:
+                continue
+            fused: GraphNode | None = None
+            if node.op.name == "core.binary.+" and len(node.outputs) == 1:
+                sum_consumers = consumers.get(node.outputs[0].name, ())
+                for consumer in sum_consumers:
+                    if (
+                        consumer.id == node.id
+                        or consumer.id in consumed_ids
+                        or node_positions[consumer.id] <= node_positions[node.id]
+                        or not (
+                            consumer.op.name == "NN.rmsnorm"
+                            or consumer.op.name.startswith("NN.rmsnorm__")
+                        )
+                    ):
+                        continue
+                    candidate = _fused_add_rmsnorm_from_norm_call(
+                        node,
+                        consumer,
+                        modules_by_name=modules_by_name,
+                    )
+                    if candidate is not None:
+                        fused = candidate
+                        consumed_ids.add(consumer.id)
+                        break
+                if fused is None:
+                    # the optimizer may have inlined the rmsnorm body into this
+                    # module: add -> (_rmsnorm | noscale call) -> param_scale
+                    for norm_consumer in sum_consumers:
+                        if (
+                            norm_consumer.id == node.id
+                            or norm_consumer.id in consumed_ids
+                            or node_positions[norm_consumer.id]
+                            <= node_positions[node.id]
+                            or not (
+                                norm_consumer.op.name == "_rmsnorm"
+                                or norm_consumer.op.name == "NN.rmsnorm_noscale"
+                                or norm_consumer.op.name.startswith(
+                                    "NN.rmsnorm_noscale__"
+                                )
+                            )
+                            or len(norm_consumer.outputs) != 1
+                        ):
+                            continue
+                        norm_consumers = consumers.get(
+                            norm_consumer.outputs[0].name, ()
+                        )
+                        if len(norm_consumers) != 1:
+                            continue
+                        scale_node = norm_consumers[0]
+                        if (
+                            scale_node.id in consumed_ids
+                            or node_positions[scale_node.id]
+                            <= node_positions[norm_consumer.id]
+                            or scale_node.op.name != "Params.param_scale"
+                        ):
+                            continue
+                        candidate = _fused_add_rmsnorm_from_inlined_chain(
+                            node,
+                            norm_consumer,
+                            scale_node,
+                            modules_by_name=modules_by_name,
+                        )
+                        if candidate is not None:
+                            fused = candidate
+                            consumed_ids.update(
+                                {norm_consumer.id, scale_node.id}
+                            )
+                            break
+            if fused is None:
+                new_nodes.append(node)
+            else:
+                module_changed = True
+                new_nodes.append(fused)
+        if module_changed:
+            changed = True
+            new_modules.append(replace(module, nodes=tuple(new_nodes)))
         else:
             new_modules.append(module)
     return replace(graph, modules=tuple(new_modules)) if changed else graph
@@ -15701,6 +16009,16 @@ def optimize_graph_program(
                 candidate = _sanitize_graph_constraints(candidate)
                 _validate_optimizer_graph(candidate, phase="dense_gate_up_linear_pair")
                 current = candidate
+        candidate = (
+            _rewrite_neutral_fused_add_rmsnorm(current, target=backend_intrinsic_target)
+            if _neutral_fused_op_enabled(backend_intrinsic_target, _FUSED_ADD_RMSNORM_OP)
+            else current
+        )
+        if candidate != current:
+            candidate = _alpha_rename_shadowed_type_dims(candidate)
+            candidate = _sanitize_graph_constraints(candidate)
+            _validate_optimizer_graph(candidate, phase="neutral_fused_add_rmsnorm")
+            current = candidate
         backend_start = time.perf_counter() if debug_timings else 0.0
         if backend_intrinsic_target == "codegen2-torch":
             _check_conflicting_torch_intrinsics(enabled_backend_intrinsics)

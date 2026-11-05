@@ -1,0 +1,479 @@
+"""Neutral fused-op graph passes: ``_fused_add_rmsnorm`` (stage 1).
+
+The pass lives entirely in the graph layer: it rewrites ``add`` -> ``NN.rmsnorm``
+call sites into a single multi-output ``_fused_add_rmsnorm`` node for targets
+whose codegen declares the op (``_NEUTRAL_FUSED_OPS_BY_TARGET``). These tests
+pin the matcher contract — what fuses, what deliberately does not — and the
+rewrite count on the real qwen3 serving graph.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from synapse.axon.ast import (
+    TypeBool,
+    TypeFloat,
+    TypeNull,
+    TypeOptional,
+    TypePath,
+    TypeTensor,
+)
+from synapse.axon.graph_ir import (
+    GraphLiteral,
+    GraphModule,
+    GraphNode,
+    GraphOp,
+    GraphPath,
+    GraphProgram,
+    GraphValue,
+    GraphValueRef,
+)
+from synapse.axon.graph_ir.optimize import (
+    _FUSED_ADD_RMSNORM_OP,
+    _NEUTRAL_FUSED_OPS_BY_TARGET,
+    _neutral_fused_op_enabled,
+    _rewrite_neutral_fused_add_rmsnorm,
+    _rmsnorm_callee_scalar_operands,
+)
+
+torch = pytest.importorskip("torch")
+
+REPO = Path(__file__).resolve().parent.parent
+QWEN3_AXON = REPO / "synapse" / "models" / "qwen3" / "generic-qwen3.axon"
+
+TENSOR_T = TypeTensor("Tensor", ("B", "S", "D"))
+SCALE_PATH_T = TypeOptional(inner=TypePath())
+EPS_LITERAL = GraphLiteral(value=1e-6, type_expr=TypeFloat())
+CAST_LITERAL = GraphLiteral(value=True, type_expr=TypeBool())
+NULL_LITERAL = GraphLiteral(value=None, type_expr=TypeNull())
+
+
+def _ref(name: str) -> GraphValueRef:
+    return GraphValueRef(name, TENSOR_T, TENSOR_T.dims)
+
+
+def _node(id, op, inputs, output_name, source_module):
+    return GraphNode(
+        id=id,
+        op=GraphOp(op),
+        inputs=tuple(inputs),
+        attrs={},
+        outputs=(GraphValue(output_name, TENSOR_T, TENSOR_T.dims),),
+        source_module=source_module,
+        type_expr=TENSOR_T,
+        dims=TENSOR_T.dims,
+    )
+
+
+def _synthetic_program(*, weight_operand=None):
+    """A minimal three-module graph with one add -> NN.rmsnorm site in main."""
+    if weight_operand is None:
+        weight_operand = GraphPath(absolute=False, parts=("w",))
+    noscale = GraphModule(
+        name="NN.rmsnorm_noscale",
+        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
+        outputs=(_ref("y"),),
+        output_names=("y",),
+        nodes=(
+            _node(
+                "noscale:0",
+                "_rmsnorm",
+                (_ref("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+                "y",
+                "NN.rmsnorm_noscale",
+            ),
+        ),
+    )
+    rmsnorm = GraphModule(
+        name="NN.rmsnorm",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("scale_path", SCALE_PATH_T, None),
+        ),
+        outputs=(_ref("ys"),),
+        output_names=("ys",),
+        nodes=(
+            _node("rms:0", "NN.rmsnorm_noscale", (_ref("x"),), "y0", "NN.rmsnorm"),
+            _node(
+                "rms:1",
+                "Params.param_scale",
+                (_ref("y0"), GraphValueRef("scale_path", SCALE_PATH_T, None)),
+                "ys",
+                "NN.rmsnorm",
+            ),
+        ),
+    )
+    main = GraphModule(
+        name="main",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("a", TENSOR_T, TENSOR_T.dims),
+        ),
+        outputs=(_ref("out"),),
+        output_names=("out",),
+        nodes=(
+            _node("main:0", "core.binary.+", (_ref("x"), _ref("a")), "s", "main"),
+            _node("main:1", "NN.rmsnorm", (_ref("s"), weight_operand), "n", "main"),
+            _node("main:2", "core.binary.+", (_ref("n"), _ref("s")), "out", "main"),
+        ),
+    )
+    return GraphProgram(modules=(main, rmsnorm, noscale), main_module="main", pragmas={})
+
+
+def _fused_nodes(program: GraphProgram):
+    return [
+        node
+        for module in program.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_ADD_RMSNORM_OP
+    ]
+
+
+def _with_fused_add_rmsnorm_declared():
+    import synapse.axon.graph_ir.optimize as optimize_module
+
+    previous = optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET
+    optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {
+        **previous,
+        "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP}),
+    }
+
+    def restore():
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = previous
+
+    return restore
+
+
+def test_fires_and_carries_both_outputs() -> None:
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_program()
+        fused = _rewrite_neutral_fused_add_rmsnorm(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _fused_nodes(fused)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert [value.name for value in node.outputs] == ["n", "s"]
+    assert node.type_expr.items == (TENSOR_T, TENSOR_T)
+    assert [operand.name for operand in node.inputs[:2]] == ["x", "a"]
+    assert isinstance(node.inputs[2], GraphPath)
+    assert node.inputs[3] is EPS_LITERAL
+    assert node.inputs[4] is CAST_LITERAL
+    main = next(module for module in fused.modules if module.name == "main")
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_ADD_RMSNORM_OP,
+        "core.binary.+",
+    ]
+    # the trailing consumer still reads both outputs by name
+    consumer = main.nodes[1]
+    assert [operand.name for operand in consumer.inputs] == ["n", "s"]
+    # id/position of the deleted add node are kept
+    assert node.id == "main:0"
+
+
+def test_inert_without_target_or_declaration() -> None:
+    program = _synthetic_program()
+    assert _rewrite_neutral_fused_add_rmsnorm(program, target=None) is program
+    assert not _neutral_fused_op_enabled(None, _FUSED_ADD_RMSNORM_OP)
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        import synapse.axon.graph_ir.optimize as optimize_module
+
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {}
+        other = _synthetic_program()
+        assert (
+            _rewrite_neutral_fused_add_rmsnorm(other, target="codegen2-torch")
+            is other
+        )
+    finally:
+        restore()
+
+
+def test_callee_scalar_extraction_contract() -> None:
+    # canonical body: single _rmsnorm node, carriable scalars
+    noscale = GraphModule(
+        name="NN.rmsnorm_noscale",
+        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
+        outputs=(_ref("y"),),
+        output_names=("y",),
+        nodes=(
+            _node(
+                "noscale:0",
+                "_rmsnorm",
+                (_ref("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+                "y",
+                "NN.rmsnorm_noscale",
+            ),
+        ),
+    )
+    assert _rmsnorm_callee_scalar_operands(noscale) == (EPS_LITERAL, CAST_LITERAL)
+    # a free/global reference is carriable (how the real qwen3 graph binds eps)
+    free_eps = GraphValueRef("EPS", TypeFloat(), None)
+    noscale_free = GraphModule(
+        name="NN.rmsnorm_noscale",
+        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
+        outputs=(_ref("y"),),
+        output_names=("y",),
+        nodes=(
+            _node(
+                "noscale:0",
+                "_rmsnorm",
+                (_ref("x"), free_eps, NULL_LITERAL, CAST_LITERAL),
+                "y",
+                "NN.rmsnorm_noscale",
+            ),
+        ),
+    )
+    assert _rmsnorm_callee_scalar_operands(noscale_free) == (free_eps, CAST_LITERAL)
+    # a reference bound to a callee parameter would dangle in the caller
+    param_eps = GraphValueRef("eps", TypeFloat(), None)
+    noscale_param = GraphModule(
+        name="NN.rmsnorm_noscale",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("eps", TypeFloat(), None),
+        ),
+        outputs=(_ref("y"),),
+        output_names=("y",),
+        nodes=(
+            _node(
+                "noscale:0",
+                "_rmsnorm",
+                (_ref("x"), param_eps, NULL_LITERAL, CAST_LITERAL),
+                "y",
+                "NN.rmsnorm_noscale",
+            ),
+        ),
+    )
+    assert _rmsnorm_callee_scalar_operands(noscale_param) is None
+    # anything but the canonical single-_rmsnorm body is rejected
+    assert _rmsnorm_callee_scalar_operands(None) is None
+
+
+def test_skips_unexpected_callee_body() -> None:
+    from dataclasses import replace as dataclass_replace
+
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_program()
+        # sabotage the callee body: two nodes is not the canonical shape
+        noscale = next(
+            module
+            for module in program.modules
+            if module.name == "NN.rmsnorm_noscale"
+        )
+        extra = _node(
+            "noscale:1",
+            "_rmsnorm",
+            (_ref("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+            "y2",
+            "NN.rmsnorm_noscale",
+        )
+        program = GraphProgram(
+            modules=tuple(
+                dataclass_replace(noscale, nodes=(*noscale.nodes, extra))
+                if module.name == "NN.rmsnorm_noscale"
+                else module
+                for module in program.modules
+            ),
+            main_module="main",
+            pragmas=program.pragmas,
+        )
+        fused = _rewrite_neutral_fused_add_rmsnorm(program, target="codegen2-torch")
+    finally:
+        restore()
+    assert _fused_nodes(fused) == []
+    assert fused is program
+
+
+def test_skips_non_path_weight() -> None:
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_program(weight_operand=_ref("x"))
+        fused = _rewrite_neutral_fused_add_rmsnorm(program, target="codegen2-torch")
+    finally:
+        restore()
+    assert _fused_nodes(fused) == []
+    assert fused is program
+
+
+def _synthetic_inlined_program(*, via_noscale_call: bool = False):
+    """The same computation after the optimizer inlines the rmsnorm body.
+
+    ``main`` holds: add -> (_rmsnorm | NN.rmsnorm_noscale call) ->
+    Params.param_scale -> trailing add consuming BOTH the scaled result and
+    the sum.
+    """
+    norm_node = (
+        _node("main:1", "NN.rmsnorm_noscale", (_ref("s"),), "n", "main")
+        if via_noscale_call
+        else _node(
+            "main:1",
+            "_rmsnorm",
+            (_ref("s"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+            "n",
+            "main",
+        )
+    )
+    main = GraphModule(
+        name="main",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("a", TENSOR_T, TENSOR_T.dims),
+        ),
+        outputs=(_ref("out"),),
+        output_names=("out",),
+        nodes=(
+            _node("main:0", "core.binary.+", (_ref("x"), _ref("a")), "s", "main"),
+            norm_node,
+            _node(
+                "main:2",
+                "Params.param_scale",
+                (_ref("n"), GraphPath(absolute=False, parts=("w",))),
+                "ps",
+                "main",
+            ),
+            _node("main:3", "core.binary.+", (_ref("ps"), _ref("s")), "out", "main"),
+        ),
+    )
+    return GraphProgram(
+        modules=(main, _synthetic_program().modules[1], _synthetic_program().modules[2]),
+        main_module="main",
+        pragmas={},
+    )
+
+
+def test_fires_on_inlined_chain() -> None:
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_inlined_program()
+        fused = _rewrite_neutral_fused_add_rmsnorm(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _fused_nodes(fused)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert [value.name for value in node.outputs] == ["ps", "s"]
+    assert [operand.name for operand in node.inputs[:2]] == ["x", "a"]
+    assert node.inputs[3] is EPS_LITERAL
+    assert node.inputs[4] is CAST_LITERAL
+    main = next(module for module in fused.modules if module.name == "main")
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_ADD_RMSNORM_OP,
+        "core.binary.+",
+    ]
+    assert [operand.name for operand in main.nodes[1].inputs] == ["ps", "s"]
+
+
+def test_fires_on_partially_inlined_chain() -> None:
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_inlined_program(via_noscale_call=True)
+        fused = _rewrite_neutral_fused_add_rmsnorm(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _fused_nodes(fused)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert [value.name for value in node.outputs] == ["ps", "s"]
+    # eps comes from the noscale callee body (a carriable literal there)
+    assert node.inputs[3] is EPS_LITERAL
+    main = next(module for module in fused.modules if module.name == "main")
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_ADD_RMSNORM_OP,
+        "core.binary.+",
+    ]
+
+
+def test_survives_the_full_optimizer() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        program = _synthetic_program()
+        optimized = optimize_graph_program(
+            program,
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:*"),
+        )
+    finally:
+        restore()
+    nodes = _fused_nodes(optimized)
+    assert len(nodes) == 1
+    main = next(module for module in optimized.modules if module.name == "main")
+    # every fused output stays consumed through the pipeline's renames
+    fused_output_names = {value.name for value in nodes[0].outputs}
+    consumed = {
+        operand.name
+        for node in main.nodes
+        for operand in node.inputs
+        if isinstance(operand, GraphValueRef)
+    }
+    assert fused_output_names <= consumed
+
+
+@pytest.fixture(scope="module")
+def qwen3_fused_program():
+    from server.loading import _compile_graph_program
+
+    restore = _with_fused_add_rmsnorm_declared()
+    try:
+        return _compile_graph_program(
+            QWEN3_AXON,
+            checkpoint_dir=None,
+            optimize_ast=True,
+            optimize_graph=True,
+            backend_intrinsics="codegen2-torch:__torch_paged_attention",
+        )
+    finally:
+        restore()
+
+
+def test_qwen3_serving_graph_fuses_the_residual_norm_sites(qwen3_fused_program) -> None:
+    graph, _config = qwen3_fused_program
+    # layers share one qwen3_block definition: one rewrite covers all callsites
+    fused_sites = [
+        (module.name, node)
+        for module in graph.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_ADD_RMSNORM_OP
+    ]
+    assert [name for name, _node in fused_sites] == ["qwen3_block"]
+    for _name, node in fused_sites:
+        assert len(node.outputs) == 2
+        assert node.type_expr.items == tuple(value.type_expr for value in node.outputs)
+        # eps arrives as the artifact's global EPS constant, cast_float literal
+        assert isinstance(node.inputs[3], GraphValueRef | GraphLiteral)
+        assert isinstance(node.inputs[4], GraphLiteral)
+        assert node.inputs[4].value is True
+
+
+def test_qwen3_sites_are_the_post_attention_residuals(qwen3_fused_program) -> None:
+    graph, _config = qwen3_fused_program
+    block = next(module for module in graph.modules if module.name == "qwen3_block")
+    fused = next(node for node in block.nodes if node.op.name == _FUSED_ADD_RMSNORM_OP)
+    normed, sum_value = fused.outputs
+    consumers = {
+        operand.name
+        for other in block.nodes
+        for operand in other.inputs
+        if isinstance(operand, GraphValueRef)
+    }
+    assert {normed.name, sum_value.name} <= consumers
+    # no plain add -> NN.rmsnorm pair is left behind in the block
+    value_to_op = {
+        output.name: node.op.name
+        for node in block.nodes
+        for output in node.outputs
+    }
+    for node in block.nodes:
+        if node.op.name.startswith("NN.rmsnorm"):
+            x_ref = next(
+                operand
+                for operand in node.inputs
+                if isinstance(operand, GraphValueRef)
+            )
+            assert value_to_op.get(x_ref.name) != "core.binary.+"
