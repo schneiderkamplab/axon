@@ -1912,6 +1912,7 @@ class Codegen2GraphModel(nn.Module):
         return (x * cos) + (rotated * sin)
 
     fused_norm_kernel: str = "torch"
+    act_kernel: str = "torch"
 
     def _fused_add_rmsnorm(self, x: Any, residual: Any, weight: Any, eps: Any = None, cast_float: Any = None) -> Any:
         """``(normed, summed)`` for residual-add + scaled rmsnorm, eager semantics.
@@ -2029,7 +2030,22 @@ class Codegen2GraphModel(nn.Module):
         Mirrors the decomposed chain operation-for-operation (``F.silu`` on
         the gate, then the binary multiply), so the eager lowering is
         bitwise-equal to the unfused sites it replaces.
+
+        ``act_kernel`` selects the implementation: ``"torch"`` (the default
+        eager decomposition) or ``"triton"``
+        (:func:`synapse.axon.codegen2_torch.fused_act_kernels.triton_fused_swiglu`,
+        an explicit opt-in bound by the fleet runner; unsupported
+        configurations raise there, no silent fallbacks).
         """
+        kernel = self.act_kernel
+        if kernel == "triton":
+            from synapse.axon.codegen2_torch.fused_act_kernels import triton_fused_swiglu
+
+            return triton_fused_swiglu(gate, up)
+        if kernel != "torch":
+            raise ValueError(
+                f"unknown act_kernel {kernel!r} (expected 'torch' or 'triton')"
+            )
         activated = F.silu(gate)
         left, right = self._align_pair(activated, up, prefer="right")
         return left * right
@@ -2043,7 +2059,24 @@ class Codegen2GraphModel(nn.Module):
         (like the builtin) as ``cumsum(values)[..., k-1:k]``, whose last
         element is the full selected sum for any topk ordering. Bitwise-equal
         to the unfused chain it replaces.
+
+        ``act_kernel`` selects the implementation: ``"torch"`` (the default
+        eager decomposition) or ``"triton"``
+        (:func:`synapse.axon.codegen2_torch.fused_act_kernels.triton_fused_softmax_topk`,
+        an explicit opt-in bound by the fleet runner; unsupported
+        configurations raise there, no silent fallbacks).
         """
+        kernel = self.act_kernel
+        if kernel == "triton":
+            from synapse.axon.codegen2_torch.fused_act_kernels import (
+                triton_fused_softmax_topk,
+            )
+
+            return triton_fused_softmax_topk(logits, int(k))
+        if kernel != "torch":
+            raise ValueError(
+                f"unknown act_kernel {kernel!r} (expected 'torch' or 'triton')"
+            )
         probs = F.softmax(logits, dim=-1, dtype=torch.float32)
         values, indices = torch.topk(probs, k, dim=-1, largest=True, sorted=False)
         cumsum = torch.cumsum(values, dim=-1)
@@ -4004,6 +4037,7 @@ class _DirectTorchEmitter:
         add(lines, 8, "return (x * cos) + (rotated * sin)")
         add(lines, 4, "")
         add(lines, 4, "fused_norm_kernel = 'torch'")
+        add(lines, 4, "act_kernel = 'torch'")
         add(lines, 4, "def _fused_add_rmsnorm(self, x, residual, weight, eps=None, cast_float=None):")
         add(lines, 8, "kernel = self.fused_norm_kernel")
         add(lines, 8, "if kernel == 'triton':")
@@ -4045,9 +4079,21 @@ class _DirectTorchEmitter:
         add(lines, 8, "return (q_normed * cos) + (q_rotated * sin), (k_normed * cos) + (k_rotated * sin)")
         add(lines, 4, "")
         add(lines, 4, "def _fused_swiglu(self, gate, up):")
+        add(lines, 8, "kernel = self.act_kernel")
+        add(lines, 8, "if kernel == 'triton':")
+        add(lines, 12, "from synapse.axon.codegen2_torch.fused_act_kernels import triton_fused_swiglu")
+        add(lines, 12, "return triton_fused_swiglu(gate, up)")
+        add(lines, 8, "if kernel != 'torch':")
+        add(lines, 12, "raise ValueError(f\"unknown act_kernel {kernel!r} (expected 'torch' or 'triton')\")")
         add(lines, 8, "return F.silu(gate) * up")
         add(lines, 4, "")
         add(lines, 4, "def _fused_softmax_topk(self, logits, k):")
+        add(lines, 8, "kernel = self.act_kernel")
+        add(lines, 8, "if kernel == 'triton':")
+        add(lines, 12, "from synapse.axon.codegen2_torch.fused_act_kernels import triton_fused_softmax_topk")
+        add(lines, 12, "return triton_fused_softmax_topk(logits, int(k))")
+        add(lines, 8, "if kernel != 'torch':")
+        add(lines, 12, "raise ValueError(f\"unknown act_kernel {kernel!r} (expected 'torch' or 'triton')\")")
         add(lines, 8, "probs = F.softmax(logits, dim=-1, dtype=torch.float32)")
         add(lines, 8, "values, indices = torch.topk(probs, k, dim=-1, largest=True, sorted=False)")
         add(lines, 8, "cumsum = torch.cumsum(values, dim=-1)")

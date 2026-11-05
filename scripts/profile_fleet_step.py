@@ -34,6 +34,8 @@ def main() -> None:
                         help="decode-attention kernel over the paged pool (default torch)")
     parser.add_argument("--norm-kernel", default=None, choices=["torch", "triton"],
                         help="kernel for the fused residual-add+rmsnorm sites (default torch)")
+    parser.add_argument("--act-kernel", default=None, choices=["torch", "triton"],
+                        help="kernel for the fused swiglu + MoE-router sites (default torch)")
     parser.add_argument("--intrinsics", default=None,
                         help="graph backend intrinsics spec (e.g. 'codegen2-torch:*,__torch_paged_attention'; default: paged attention only)")
     args = parser.parse_args()
@@ -49,6 +51,7 @@ def main() -> None:
         device=args.device,
         kv_kernel=args.kv_kernel,
         norm_kernel=args.norm_kernel,
+        act_kernel=args.act_kernel,
         backend_intrinsics=args.intrinsics,
     )
     params = GenerateParams(max_new_tokens=args.tokens, temperature=0.0)

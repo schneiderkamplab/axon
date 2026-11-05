@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Serving A/B probe for the neutral fused-op tier (stages 1+2).
+"""Serving A/B probe for the neutral fused-op tier (stages 1+2+3).
 
 Three configurations of the SAME fleet serving path (real checkpoint, fp16):
 
-- ``baseline``: the fused-op registry emptied — plain add -> NN.rmsnorm
-  and norm -> rope decompositions everywhere (what shipped before the
-  fused-op tier),
-- ``eager``: fusion active (both ``_fused_add_rmsnorm`` and
-  ``_fused_qk_norm_rope``), eager decomposition lowering (commit-2 parity
-  point; same kernels, different graph shape),
-- ``triton``: fusion active + the opt-in Triton fused-norm kernels.
+- ``baseline``: the fused-op registry emptied — plain add -> NN.rmsnorm,
+  norm -> rope, swiglu, and router decompositions everywhere (what shipped
+  before the fused-op tier),
+- ``eager``: fusion active (``_fused_add_rmsnorm``,
+  ``_fused_qk_norm_rope``, ``_fused_swiglu``, ``_fused_softmax_topk``),
+  eager decomposition lowering (the parity point; same kernels, different
+  graph shape),
+- ``triton``: fusion active + the opt-in Triton fused-norm and
+  fused-activation kernels.
 
 Each run greedy-generates a fixed prompt set (parity hash), measures
 aggregate decode throughput at batch 1 and batch 4, and profiles CUDA
@@ -20,7 +22,7 @@ directory (repo policy: run artifacts below ``log/<run-id>``).
 
 Usage:
     CUDA_VISIBLE_DEVICES=2 OMP_NUM_THREADS=8 python scripts/probe_fused_ops.py \
-        --compare [--log-dir log/fused_ops_stage2] [--tokens 24]
+        --compare [--log-dir log/fused_ops_stage3_run1] [--tokens 24]
 """
 
 from __future__ import annotations
@@ -72,6 +74,7 @@ def measure(config: str, tokens: int) -> dict:
             device="cuda",
             kv_kernel="torch",
             norm_kernel="triton" if config == "triton" else "torch",
+            act_kernel="triton" if config == "triton" else "torch",
             backend_intrinsics=SERVING_SPEC,
         )
     finally:
@@ -124,11 +127,11 @@ def main() -> None:
     parser.add_argument("--config", choices=["baseline", "eager", "triton"])
     parser.add_argument("--compare", action="store_true", help="run all three configs and write summary.md")
     parser.add_argument("--tokens", type=int, default=24)
-    parser.add_argument("--log-dir", default=None, help="output dir for --compare (default log/fused_ops_stage1)")
+    parser.add_argument("--log-dir", default=None, help="output dir for --compare (default log/fused_ops)")
     args = parser.parse_args()
 
     if args.compare:
-        log_dir = Path(args.log_dir or "log/fused_ops_stage1")
+        log_dir = Path(args.log_dir or "log/fused_ops")
         log_dir.mkdir(parents=True, exist_ok=True)
         results = []
         for config in ("baseline", "eager", "triton"):
@@ -149,7 +152,7 @@ def main() -> None:
 
     assert args.config is not None
     result = measure(args.config, args.tokens)
-    out = Path(args.log_dir or "log/fused_ops_stage1") / f"{args.config}.json"
+    out = Path(args.log_dir or "log/fused_ops") / f"{args.config}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
@@ -165,7 +168,7 @@ def _write_summary(log_dir: Path, results: list[dict]) -> None:
     base_b1, base_launches = b1["baseline"], launches["baseline"]
 
     lines = [
-        "# Neutral fused ops (stages 1+2): serving A/B (qwen3-0.6B fp16, fleet engine)",
+        "# Neutral fused-op tier (stages 1+2+3): serving A/B (qwen3-0.6B fp16, fleet engine)",
         "",
         f"Greedy parity across configurations: {'IDENTICAL' if parity_ok else 'DIFFERS'} "
         f"(sha {hashes['baseline']}/{hashes['eager']}/{hashes['triton']})",

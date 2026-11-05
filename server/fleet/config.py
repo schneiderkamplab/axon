@@ -71,6 +71,14 @@ class Config:
     # constraints raised loudly; the eager path stays available per-call
     # rules in the kernel wrapper.
     norm_kernel: str = "torch"
+    # Activation + router kernel for the _fused_swiglu / _fused_softmax_topk
+    # sites (fleet addition): "torch" runs the eager decompositions (the
+    # artifact default); "triton" binds the fused Triton kernels
+    # (synapse/axon/codegen2_torch/fused_act_kernels.py) onto the model —
+    # cuda device, float16/float32 tensors, same-shape swiglu pairs,
+    # contiguous logits, k <= 32. All constraints raised loudly; the eager
+    # path stays available per-call rules in the kernel wrappers.
+    act_kernel: str = "torch"
     # Prefill masking mode of the served artifact (fleet addition, not in
     # upstream nano-vllm): True for causal decoders, False for PrefixLM
     # artifacts (bidirectional attention over the prompt region). Set by
@@ -85,6 +93,9 @@ class Config:
         )
         assert self.norm_kernel in ("torch", "triton"), (
             f"norm_kernel must be 'torch' or 'triton', got {self.norm_kernel!r}"
+        )
+        assert self.act_kernel in ("torch", "triton"), (
+            f"act_kernel must be 'torch' or 'triton', got {self.act_kernel!r}"
         )
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = ModelConfigView(self.model_config)
