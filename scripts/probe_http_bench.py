@@ -121,7 +121,12 @@ class _Client:
         raise RuntimeError("unreachable")
 
     def post_stream(self, endpoint: str, payload: dict, on_chunk) -> tuple[int, dict | None, str]:
-        """POST and consume an SSE stream, calling ``on_chunk(delta_obj)`` per event."""
+        """POST and consume an SSE stream, calling ``on_chunk(delta_obj)`` per event.
+
+        The response body is consumed to its end (never abandoned mid-stream):
+        leaving unread bytes on a keep-alive connection poisons the next
+        request on it (``ResponseNotReady``). The final ``usage`` event wins.
+        """
         body = json.dumps(payload).encode()
         try:
             conn = self._connection()
@@ -136,13 +141,14 @@ class _Client:
             if status != 200:
                 raw = response.read()
                 return status, None, raw[:200].decode(errors="replace")
+            usage_event: dict | None = None
             for raw_line in response:
                 line = raw_line.decode(errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
                 data = line[len("data:"):].strip()
                 if data == "[DONE]":
-                    break
+                    continue  # keep consuming to the end of the chunked body
                 try:
                     event = json.loads(data)
                 except json.JSONDecodeError:
@@ -150,8 +156,8 @@ class _Client:
                 on_chunk(event)
                 usage = event.get("usage")
                 if isinstance(usage, dict) and usage.get("completion_tokens"):
-                    return status, event, ""
-            return status, None, "stream ended without usage chunk"
+                    usage_event = usage
+            return status, usage_event, "" if usage_event else "stream ended without usage chunk"
         except (http.client.HTTPException, OSError, ConnectionError):
             self._conn = None
             raise
@@ -219,8 +225,11 @@ def _run_level(
 
             def on_chunk(event: dict) -> None:
                 choices = event.get("choices") or []
-                delta = choices[0].get("delta", {}) if choices else {}
-                if delta.get("content"):
+                choice = choices[0] if choices else {}
+                # completions streams carry choice["text"]; chat streams carry
+                # choice["delta"]["content"] — accept both shapes.
+                piece = choice.get("text") or (choice.get("delta") or {}).get("content")
+                if piece:
                     if not first_token:
                         first_token.append(time.perf_counter())
                     output_tokens[0] += 1
