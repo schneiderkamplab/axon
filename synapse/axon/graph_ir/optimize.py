@@ -325,7 +325,7 @@ _FUSED_ADD_RMSNORM_OP = "_fused_add_rmsnorm"
 _FUSED_QK_NORM_ROPE_OP = "_fused_qk_norm_rope"
 
 _NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {
-    "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP}),
+    "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP, _FUSED_QK_NORM_ROPE_OP}),
 }
 
 
@@ -6226,38 +6226,41 @@ def _fused_qk_norm_rope_node(
     )
 
 
-def _fused_qk_norm_rope_from_rope_call(
+def _qk_norm_site_from_value(
+    value_name: str,
     rope_node: GraphNode,
-    norm_q_node: GraphNode,
-    norm_k_node: GraphNode,
     *,
+    producers: Mapping[str, GraphNode],
+    consumers: Mapping[str, list[GraphNode]],
+    node_positions: Mapping[str, int],
     modules_by_name: Mapping[str, GraphModule],
-) -> GraphNode | None:
-    """Fused node for ``rmsnorm(q), rmsnorm(k) -> rope_pair_base_factors``.
+) -> tuple[GraphOperand, GraphOperand, GraphOperand, GraphOperand, frozenset[str]] | None:
+    """Resolve one q/k-norm site feeding the rope call; ``None`` leaves it unfused.
 
-    Both norms must be canonical ``NN.rmsnorm`` calls — callee body verified
-    (``NN.rmsnorm`` = ``NN.rmsnorm_noscale`` call + ``Params.param_scale``,
-    the noscale body a single ``_rmsnorm`` node), parameter-path weight,
-    carriable ``(eps, cast_float)`` scalars — and both outputs must feed
-    ONLY the rope call. Anything else is left for the per-backend
-    decomposition.
+    Two shapes match, mirroring ``_fused_add_rmsnorm``:
+
+    - the canonical ``NN.rmsnorm`` call (callee body verified, parameter-path
+      weight, carriable ``(eps, cast_float)`` scalars), and
+    - the inlined chain ``_rmsnorm | NN.rmsnorm_noscale -> Params.param_scale``
+      the optimizer leaves in the caller for small/single-callsite modules.
+
+    Returns ``(pre_norm_operand, weight_operand, eps, cast_float, consumed_ids)``.
+    The resolved value must have the rope call as its sole consumer, and in
+    the inlined shape the norm node's output must feed only the scale node.
     """
-    if len(rope_node.inputs) != 4 or len(rope_node.outputs) != 2:
+    producer = producers.get(value_name)
+    if producer is None or producer.id == rope_node.id:
         return None
-    for operand in rope_node.inputs:
-        if not isinstance(operand, GraphValueRef):
-            return None
-    if rope_node.inputs[0].name != norm_q_node.outputs[0].name:
+    if len(consumers.get(value_name, ())) != 1:
         return None
-    if rope_node.inputs[1].name != norm_k_node.outputs[0].name:
+    if node_positions[producer.id] >= node_positions[rope_node.id]:
         return None
-    scalars_by_norm = []
-    for norm_node in (norm_q_node, norm_k_node):
-        if len(norm_node.inputs) != 2 or len(norm_node.outputs) != 1:
+    if producer.op.name == "NN.rmsnorm" or producer.op.name.startswith("NN.rmsnorm__"):
+        if len(producer.inputs) != 2 or len(producer.outputs) != 1:
             return None
-        if not isinstance(norm_node.inputs[1], GraphPath):
+        if not isinstance(producer.inputs[1], GraphPath):
             return None
-        rms_module = modules_by_name.get(norm_node.op.name)
+        rms_module = modules_by_name.get(producer.op.name)
         if rms_module is None or len(rms_module.nodes) != 2 or len(rms_module.inputs) != 2:
             return None
         noscale_call, param_scale_node = rms_module.nodes
@@ -6283,19 +6286,84 @@ def _fused_qk_norm_rope_from_rope_call(
         scalars = _rmsnorm_callee_scalar_operands(modules_by_name.get(noscale_call.op.name))
         if scalars is None:
             return None
-        scalars_by_norm.append(scalars)
-    (eps_q, cast_q), (eps_k, cast_k) = scalars_by_norm
+        eps, cast_float = scalars
+        return (
+            producer.inputs[0],
+            producer.inputs[1],
+            eps,
+            cast_float,
+            frozenset({producer.id}),
+        )
+    if producer.op.name == "Params.param_scale":
+        if len(producer.inputs) != 2 or len(producer.outputs) != 1:
+            return None
+        if not isinstance(producer.inputs[1], GraphPath):
+            return None
+        norm_ref = producer.inputs[0]
+        if not isinstance(norm_ref, GraphValueRef):
+            return None
+        norm_node = producers.get(norm_ref.name)
+        if norm_node is None or norm_node.id == rope_node.id:
+            return None
+        if len(consumers.get(norm_ref.name, ())) != 1:
+            return None
+        if node_positions[norm_node.id] >= node_positions[producer.id]:
+            return None
+        if norm_node.op.name == "_rmsnorm":
+            if len(norm_node.inputs) < 4 or len(norm_node.outputs) != 1:
+                return None
+            eps, cast_float = norm_node.inputs[1], norm_node.inputs[3]
+        elif norm_node.op.name == "NN.rmsnorm_noscale" or norm_node.op.name.startswith(
+            "NN.rmsnorm_noscale__"
+        ):
+            if len(norm_node.inputs) != 1 or len(norm_node.outputs) != 1:
+                return None
+            scalars = _rmsnorm_callee_scalar_operands(modules_by_name.get(norm_node.op.name))
+            if scalars is None:
+                return None
+            eps, cast_float = scalars
+        else:
+            return None
+        return (
+            norm_node.inputs[0],
+            producer.inputs[1],
+            eps,
+            cast_float,
+            frozenset({producer.id, norm_node.id}),
+        )
+    return None
+
+
+def _fused_qk_norm_rope_from_rope_call(
+    rope_node: GraphNode,
+    q_site,
+    k_site,
+) -> GraphNode | None:
+    """Fused node for ``rmsnorm(q), rmsnorm(k) -> rope_pair_base_factors``.
+
+    ``q_site``/``k_site`` are the resolved per-side tuples from
+    :func:`_qk_norm_site_from_value`; both sides must agree on the shared
+    ``(eps, cast_float)`` scalars. Anything else is left for the per-backend
+    decomposition.
+    """
+    if len(rope_node.inputs) != 4 or len(rope_node.outputs) != 2:
+        return None
+    for operand in rope_node.inputs:
+        if not isinstance(operand, GraphValueRef):
+            return None
+    (q_operand, q_weight, eps_q, cast_q, consumed_q) = q_site
+    (k_operand, k_weight, eps_k, cast_k, consumed_k) = k_site
     if eps_q != eps_k or cast_q != cast_k:
         return None
     return _fused_qk_norm_rope_node(
         rope_node,
-        q_operand=norm_q_node.inputs[0],
-        k_operand=norm_k_node.inputs[0],
-        q_weight_operand=norm_q_node.inputs[1],
-        k_weight_operand=norm_k_node.inputs[1],
+        q_operand=q_operand,
+        k_operand=k_operand,
+        q_weight_operand=q_weight,
+        k_weight_operand=k_weight,
         eps=eps_q,
         cast_float=cast_q,
-    )
+    ), frozenset.union(consumed_q, consumed_k)
 
 
 def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | None) -> GraphProgram:
@@ -6303,9 +6371,11 @@ def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | No
 
     Neutral fused-op pass: matches the typed structure of a
     ``Positions.rope_pair_base_factors`` call whose q and k inputs are each
-    produced by exactly one canonical ``NN.rmsnorm`` (the per-head q/k-norm
-    sites), and replaces the rope call with a single multi-output
-    ``_fused_qk_norm_rope`` node. The two norm nodes become dead and are
+    produced by a per-head rmsnorm — either the canonical ``NN.rmsnorm``
+    call or the inlined ``_rmsnorm``/``NN.rmsnorm_noscale`` ->
+    ``Params.param_scale`` chain the optimizer leaves in the caller — and
+    replaces the rope call with a single multi-output
+    ``_fused_qk_norm_rope`` node. The two norm sites become dead and are
     removed by the ordinary dead-temp elimination on the following optimizer
     iteration. Fires only for targets that declare the op
     (``_NEUTRAL_FUSED_OPS_BY_TARGET``); every unmatched site keeps its
@@ -6338,35 +6408,35 @@ def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | No
             if node.op.name == _ROPE_PAIR_BASE_FACTORS_OP or node.op.name.startswith(
                 _ROPE_PAIR_BASE_FACTORS_OP + "__"
             ):
-                norm_nodes: list[GraphNode | None] = []
-                for operand in node.inputs[:2]:
-                    norm_node: GraphNode | None = None
-                    if isinstance(operand, GraphValueRef):
-                        # the norm must be the sole producer of the value...
-                        producer = producers.get(operand.name)
-                        if (
-                            producer is not None
-                            and producer.id != node.id
-                            and producer.id not in consumed_ids
-                            and node_positions[producer.id] < node_positions[node.id]
-                            and (
-                                producer.op.name == "NN.rmsnorm"
-                                or producer.op.name.startswith("NN.rmsnorm__")
-                            )
-                            # ...and the rope call its sole consumer
-                            and len(consumers.get(operand.name, ())) == 1
-                        ):
-                            norm_node = producer
-                    norm_nodes.append(norm_node)
-                if norm_nodes[0] is not None and norm_nodes[1] is not None:
-                    fused = _fused_qk_norm_rope_from_rope_call(
+                site_q = (
+                    _qk_norm_site_from_value(
+                        node.inputs[0].name,
                         node,
-                        norm_nodes[0],
-                        norm_nodes[1],
+                        producers=producers,
+                        consumers=consumers,
+                        node_positions=node_positions,
                         modules_by_name=modules_by_name,
                     )
-                    if fused is not None:
-                        consumed_ids.update({norm_nodes[0].id, norm_nodes[1].id})
+                    if isinstance(node.inputs[0], GraphValueRef)
+                    else None
+                )
+                site_k = (
+                    _qk_norm_site_from_value(
+                        node.inputs[1].name,
+                        node,
+                        producers=producers,
+                        consumers=consumers,
+                        node_positions=node_positions,
+                        modules_by_name=modules_by_name,
+                    )
+                    if isinstance(node.inputs[1], GraphValueRef)
+                    else None
+                )
+                if site_q is not None and site_k is not None:
+                    resolved = _fused_qk_norm_rope_from_rope_call(node, site_q, site_k)
+                    if resolved is not None:
+                        fused, site_consumed = resolved
+                        consumed_ids.update(site_consumed)
             if fused is None:
                 new_nodes.append(node)
             else:

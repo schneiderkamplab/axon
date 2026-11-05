@@ -1958,6 +1958,47 @@ class Codegen2GraphModel(nn.Module):
             )
         return (weight * normed, summed)
 
+    def _fused_qk_norm_rope(
+        self,
+        q: Any,
+        k: Any,
+        q_weight: Any,
+        k_weight: Any,
+        sin: Any,
+        cos: Any,
+        eps: Any = None,
+        cast_float: Any = None,
+    ) -> Any:
+        """``(rotated_q, rotated_k)`` for per-head q/k rmsnorm + rope, eager semantics.
+
+        Mirrors the decomposed chain operation-for-operation: the per-head
+        rmsnorm statistics run in float32 when ``cast_float`` is set and the
+        normalized value is cast back before the weight multiply; the rope
+        application is the builtin's rotate-half form (``(x * cos) +
+        (cat(-x2, x1) * sin)``), with torch's dtype promotions doing exactly
+        what the decomposition does (float32 sin/cos promote the rotated
+        result to float32). ``None`` eps/cast_float fall back to the builtin
+        defaults (1e-6 / True).
+        """
+        eps_value = 1e-6 if eps is None else float(eps)
+        do_cast = True if cast_float is None else bool(cast_float)
+        if do_cast:
+            q_float = q.float()
+            q_normed = (
+                q_float * torch.rsqrt(torch.mean(q_float * q_float, dim=-1, keepdim=True) + eps_value)
+            ).to(dtype=q.dtype) * q_weight
+            k_float = k.float()
+            k_normed = (
+                k_float * torch.rsqrt(torch.mean(k_float * k_float, dim=-1, keepdim=True) + eps_value)
+            ).to(dtype=k.dtype) * k_weight
+        else:
+            q_normed = q * torch.rsqrt(torch.mean(q * q, dim=-1, keepdim=True) + eps_value) * q_weight
+            k_normed = k * torch.rsqrt(torch.mean(k * k, dim=-1, keepdim=True) + eps_value) * k_weight
+        half = q.shape[-1] // 2
+        q_rotated = torch.cat((-q_normed[..., half:], q_normed[..., :half]), dim=-1)
+        k_rotated = torch.cat((-k_normed[..., half:], k_normed[..., :half]), dim=-1)
+        return (q_normed * cos) + (q_rotated * sin), (k_normed * cos) + (k_rotated * sin)
+
     _sdpa_mask_cache: dict = {}
 
     @classmethod
@@ -2552,6 +2593,22 @@ class Codegen2GraphModel(nn.Module):
             eps = args[3] if len(args) > 3 and not self._is_null(args[3]) else None
             cast_float = args[4] if len(args) > 4 and not self._is_null(args[4]) else None
             out(self._fused_add_rmsnorm(args[0], args[1], weight, eps=eps, cast_float=cast_float))
+            return True
+
+        if primitive == "fused_qk_norm_rope":
+            if len(args) != 8:
+                raise ValueError(
+                    "_fused_qk_norm_rope expects q, k, q weight path, k weight path, sin, cos, eps, and cast_float"
+                )
+            q_weight = self._required_param(args[2].lstrip("@"), field="rmsnorm.weight")
+            k_weight = self._required_param(args[3].lstrip("@"), field="rmsnorm.weight")
+            eps = args[6] if not self._is_null(args[6]) else None
+            cast_float = args[7] if not self._is_null(args[7]) else None
+            out(
+                self._fused_qk_norm_rope(
+                    args[0], args[1], q_weight, k_weight, args[4], args[5], eps=eps, cast_float=cast_float
+                )
+            )
             return True
 
         if primitive == "conv1d":
@@ -3900,6 +3957,22 @@ class _DirectTorchEmitter:
         add(lines, 8, "else:")
         add(lines, 12, "normed = summed * torch.rsqrt(torch.mean(summed * summed, dim=-1, keepdim=True) + eps_value)")
         add(lines, 8, "return (weight * normed, summed)")
+        add(lines, 4, "")
+        add(lines, 4, "def _fused_qk_norm_rope(self, q, k, q_weight, k_weight, sin, cos, eps=None, cast_float=None):")
+        add(lines, 8, "eps_value = 1e-6 if eps is None else float(eps)")
+        add(lines, 8, "do_cast = True if cast_float is None else bool(cast_float)")
+        add(lines, 8, "if do_cast:")
+        add(lines, 12, "q_float = q.float()")
+        add(lines, 12, "q_normed = (q_float * torch.rsqrt(torch.mean(q_float * q_float, dim=-1, keepdim=True) + eps_value)).to(dtype=q.dtype) * q_weight")
+        add(lines, 12, "k_float = k.float()")
+        add(lines, 12, "k_normed = (k_float * torch.rsqrt(torch.mean(k_float * k_float, dim=-1, keepdim=True) + eps_value)).to(dtype=k.dtype) * k_weight")
+        add(lines, 8, "else:")
+        add(lines, 12, "q_normed = q * torch.rsqrt(torch.mean(q * q, dim=-1, keepdim=True) + eps_value) * q_weight")
+        add(lines, 12, "k_normed = k * torch.rsqrt(torch.mean(k * k, dim=-1, keepdim=True) + eps_value) * k_weight")
+        add(lines, 8, "half = q.shape[-1] // 2")
+        add(lines, 8, "q_rotated = torch.cat((-q_normed[..., half:], q_normed[..., :half]), dim=-1)")
+        add(lines, 8, "k_rotated = torch.cat((-k_normed[..., half:], k_normed[..., :half]), dim=-1)")
+        add(lines, 8, "return (q_normed * cos) + (q_rotated * sin), (k_normed * cos) + (k_rotated * sin)")
         add(lines, 4, "")
         add(lines, 4, "_sdpa_mask_cache = {}")
         add(lines, 4, "@classmethod")
@@ -6417,6 +6490,17 @@ class _DirectTorchEmitter:
             eps = float_arg(3, "1e-6")
             cast_float = bool_arg(4, "True")
             return f"self._fused_add_rmsnorm({args[0]}, {args[1]}, self._param({args[2]}), {eps}, {cast_float})"
+        if primitive == "fused_qk_norm_rope":
+            if len(args) != 8:
+                raise ValueError(
+                    "_fused_qk_norm_rope expects q, k, q weight path, k weight path, sin, cos, eps, and cast_float"
+                )
+            eps = float_arg(6, "1e-6")
+            cast_float = bool_arg(7, "True")
+            return (
+                f"self._fused_qk_norm_rope({args[0]}, {args[1]}, self._param({args[2]}), "
+                f"self._param({args[3]}), {args[4]}, {args[5]}, {eps}, {cast_float})"
+            )
         if primitive == "conv1d":
             return f"self._conv1d({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]}, {args[5]}, {args[6]}, {args[7]})"
         if primitive == "tensor_like":

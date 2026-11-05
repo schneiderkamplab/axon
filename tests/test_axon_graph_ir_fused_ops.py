@@ -571,14 +571,19 @@ def _ref4(name: str, t=QK_T) -> GraphValueRef:
 
 
 def _multi_node(id, op, inputs, output_names, source_module, type_expr):
+    outputs = tuple(
+        GraphValue(name, value_type, value_type.dims)
+        for name, value_type in zip(output_names, type_expr.items)
+    )
     return GraphNode(
         id=id,
         op=GraphOp(op),
         inputs=tuple(inputs),
         attrs={},
-        outputs=tuple(GraphValue(name, value_type, value_type.dims) for name, value_type in zip(output_names, type_expr.items)),
+        outputs=outputs,
         source_module=source_module,
-        type_expr=type_expr,
+        # single-output nodes carry the bare type; multi-output nodes the tuple
+        type_expr=type_expr if len(outputs) > 1 else type_expr.items[0],
         dims=None,
     )
 
@@ -601,27 +606,31 @@ def _qk_rope_synthetic_program(
 
     noscale = GraphModule(
         name="NN.rmsnorm_noscale",
-        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
-        outputs=(_ref("y"),),
+        inputs=(GraphValue("x", QK_T, QK_T.dims),),
+        outputs=(_ref4("y"),),
         output_names=("y",),
         nodes=(
-            _node(
+            _multi_node(
                 "noscale:0",
                 "_rmsnorm",
-                (_ref("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
-                "y",
+                (_ref4("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+                ("y",),
                 "NN.rmsnorm_noscale",
+                TypeTuple((QK_T,)),
             ),
         ),
     )
     rmsnorm_nodes = (
-        _node("rms:0", "NN.rmsnorm_noscale", (_ref("x"),), "y0", "NN.rmsnorm"),
-        _node(
+        _multi_node(
+            "rms:0", "NN.rmsnorm_noscale", (_ref4("x"),), ("y0",), "NN.rmsnorm", TypeTuple((QK_T,))
+        ),
+        _multi_node(
             "rms:1",
             "Params.param_scale",
-            (_ref("y0"), GraphValueRef("scale_path", SCALE_PATH_T, None)),
-            "ys",
+            (_ref4("y0"), GraphValueRef("scale_path", SCALE_PATH_T, None)),
+            ("ys",),
             "NN.rmsnorm",
+            TypeTuple((QK_T,)),
         ),
     )
     if break_callee_body:
@@ -629,16 +638,30 @@ def _qk_rope_synthetic_program(
     rmsnorm = GraphModule(
         name="NN.rmsnorm",
         inputs=(
-            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("x", QK_T, QK_T.dims),
             GraphValue("scale_path", SCALE_PATH_T, None),
         ),
-        outputs=(_ref("ys"),),
+        outputs=(_ref4("ys"),),
         output_names=("ys",),
         nodes=rmsnorm_nodes,
     )
     main_nodes = [
-        _node("main:0", "NN.rmsnorm", (_ref4("q_src"), q_weight_operand), "qn", "main"),
-        _node("main:1", "NN.rmsnorm", (_ref4("k_src"), k_weight_operand), "kn", "main"),
+        _multi_node(
+            "main:0",
+            "NN.rmsnorm",
+            (_ref4("q_src"), q_weight_operand),
+            ("qn",),
+            "main",
+            TypeTuple((QK_T,)),
+        ),
+        _multi_node(
+            "main:1",
+            "NN.rmsnorm",
+            (_ref4("k_src"), k_weight_operand),
+            ("kn",),
+            "main",
+            TypeTuple((QK_T,)),
+        ),
         _multi_node(
             "main:2",
             "Positions.rope_pair_base_factors",
@@ -647,10 +670,13 @@ def _qk_rope_synthetic_program(
             "main",
             TypeTuple((QK_T, QK_T)),
         ),
-        _node("main:3", "core.binary.+", (_ref4("qr"), _ref4("kr")), "out", "main"),
     ]
     if q_extra_consumer:
-        main_nodes.insert(3, _node("main:2b", "core.alias", (_ref4("qn"),), "qn_alias", "main"))
+        main_nodes.append(
+            _multi_node(
+                "main:2b", "core.alias", (_ref4("qn"),), ("qn_alias",), "main", TypeTuple((QK_T,))
+            )
+        )
     main = GraphModule(
         name="main",
         inputs=(
@@ -659,8 +685,8 @@ def _qk_rope_synthetic_program(
             GraphValue("sin", SIN_T, SIN_T.dims),
             GraphValue("cos", SIN_T, SIN_T.dims),
         ),
-        outputs=(_ref4("out"),),
-        output_names=("out",),
+        outputs=(_ref4("qr"), _ref4("kr")),
+        output_names=("qr", "kr"),
         nodes=tuple(main_nodes),
     )
     return GraphProgram(modules=(main, rmsnorm, noscale), main_module="main", pragmas={})
@@ -673,6 +699,22 @@ def _with_fused_qk_norm_rope_declared():
     optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {
         **previous,
         "codegen2-torch": previous.get("codegen2-torch", frozenset()) | {_FUSED_QK_NORM_ROPE_OP},
+    }
+
+    def restore():
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = previous
+
+    return restore
+
+
+def _without_fused_qk_norm_rope_declared():
+    """Baseline twin: the op stays undeclared so every site keeps its decomposition."""
+    import synapse.axon.graph_ir.optimize as optimize_module
+
+    previous = optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET
+    optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {
+        **previous,
+        "codegen2-torch": previous.get("codegen2-torch", frozenset()) - {_FUSED_QK_NORM_ROPE_OP},
     }
 
     def restore():
@@ -705,14 +747,8 @@ def test_qk_norm_rope_fires_and_keeps_rope_outputs() -> None:
     assert isinstance(node.inputs[3], GraphPath) and node.inputs[3].parts == ("wk",)
     assert [value.name for value in node.inputs[4:6]] == ["sin", "cos"]
     assert node.inputs[6] == EPS_LITERAL and node.inputs[7] == CAST_LITERAL
-    # the fused outputs stay consumed by the downstream sink
-    consumed = {
-        operand.name
-        for other in main.nodes
-        for operand in other.inputs
-        if isinstance(operand, GraphValueRef)
-    }
-    assert {"qr", "kr"} <= consumed
+    # the fused outputs are the module outputs (qr/kr consumed downstream)
+    assert [value.name for value in main.outputs] == ["qr", "kr"]
 
 
 def test_qk_norm_rope_inert_without_target_or_declaration() -> None:
@@ -802,3 +838,98 @@ def test_qk_norm_rope_survives_the_full_optimizer(qwen3_qk_fused_program) -> Non
         if isinstance(operand, GraphValueRef)
     }
     assert {value.name for value in node.outputs} <= consumed
+
+
+def test_qk_emitted_decomposition_matches_reference_chain() -> None:
+    """The torch lowering of ``_fused_qk_norm_rope`` is bitwise-equal to the
+    decomposed chain it replaces (per-head rmsnorm with float32 statistics,
+    cast back before the weight multiply, then the builtin's rotate-half
+    rope with torch's dtype promotions).
+    """
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import emit_model_code_from_graph_ir
+
+    restore = _with_fused_qk_norm_rope_declared()
+    try:
+        fused = optimize_graph_program(
+            _qk_rope_synthetic_program(),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:*"),
+        )
+    finally:
+        restore()
+    assert len(_qk_fused_nodes(fused)) == 1
+
+    namespace: dict[str, object] = {}
+    exec(emit_model_code_from_graph_ir(fused), namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    model = model_cls.from_state_dict(
+        {
+            "wq": torch.randn(8, generator=torch.Generator().manual_seed(5), dtype=torch.float16),
+            "wk": torch.randn(8, generator=torch.Generator().manual_seed(6), dtype=torch.float16),
+        }
+    )
+    gen = torch.Generator().manual_seed(7)
+    q_src = torch.randn(2, 4, 3, 8, generator=gen, dtype=torch.float16)
+    k_src = torch.randn(2, 2, 3, 8, generator=gen, dtype=torch.float16)
+    sin = torch.randn(2, 1, 3, 8, generator=gen)
+    cos = torch.randn(2, 1, 3, 8, generator=gen)
+    result = model.forward(q_src=q_src, k_src=k_src, sin=sin, cos=cos)
+    q_out, k_out = result["qr"], result["kr"]
+
+    def chain(x, w):
+        xf = x.float()
+        normed = (xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + 1e-6)).to(dtype=x.dtype) * w
+        half = x.shape[-1] // 2
+        rotated = torch.cat((-normed[..., half:], normed[..., :half]), dim=-1)
+        return (normed * cos) + (rotated * sin)
+
+    assert torch.equal(q_out, chain(q_src, model.state_dict_tensors["wq"]))
+    assert torch.equal(k_out, chain(k_src, model.state_dict_tensors["wk"]))
+    # float32 sin/cos promote the rope output to float32 exactly as the
+    # decomposition does (paged attention then runs in that dtype)
+    assert q_out.dtype == torch.float32 and k_out.dtype == torch.float32
+
+
+def test_qk_interpreter_fused_matches_reference_chain() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import Codegen2GraphModel
+
+    restore = _with_fused_qk_norm_rope_declared()
+    try:
+        fused = optimize_graph_program(
+            _qk_rope_synthetic_program(),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:*"),
+        )
+    finally:
+        restore()
+    assert len(_qk_fused_nodes(fused)) == 1
+
+    wq = torch.randn(8, generator=torch.Generator().manual_seed(5))
+    wk = torch.randn(8, generator=torch.Generator().manual_seed(6))
+    gen = torch.Generator().manual_seed(7)
+    q_src = torch.randn(2, 4, 3, 8, generator=gen)
+    k_src = torch.randn(2, 2, 3, 8, generator=gen)
+    sin = torch.randn(2, 1, 3, 8, generator=gen)
+    cos = torch.randn(2, 1, 3, 8, generator=gen)
+    model = Codegen2GraphModel(graph=fused, state_dict={"wq": wq, "wk": wk})
+    result = model.forward(q_src=q_src, k_src=k_src, sin=sin, cos=cos)
+    q_out, k_out = result["qr"], result["kr"]
+
+    def chain(x, w):
+        xf = x.float()
+        normed = (xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + 1e-6)).to(dtype=x.dtype) * w
+        half = x.shape[-1] // 2
+        rotated = torch.cat((-normed[..., half:], normed[..., :half]), dim=-1)
+        return (normed * cos) + (rotated * sin)
+
+    assert torch.equal(q_out, chain(q_src, wq))
+    assert torch.equal(k_out, chain(k_src, wk))
+
+
+def _qk_fused_nodes(program: GraphProgram):
+    return [
+        node
+        for module in program.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_QK_NORM_ROPE_OP
+    ]
