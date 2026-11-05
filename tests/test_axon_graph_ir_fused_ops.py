@@ -15,14 +15,18 @@ import pytest
 
 from synapse.axon.ast import (
     TypeBool,
+    TypeDim,
     TypeFloat,
+    TypeInt,
     TypeNull,
     TypeOptional,
     TypePath,
+    TypeString,
     TypeTensor,
     TypeTuple,
 )
 from synapse.axon.graph_ir import (
+    GraphExpr,
     GraphLiteral,
     GraphModule,
     GraphNode,
@@ -35,10 +39,14 @@ from synapse.axon.graph_ir import (
 from synapse.axon.graph_ir.optimize import (
     _FUSED_ADD_RMSNORM_OP,
     _FUSED_QK_NORM_ROPE_OP,
+    _FUSED_SOFTMAX_TOPK_OP,
+    _FUSED_SWIGLU_OP,
     _NEUTRAL_FUSED_OPS_BY_TARGET,
     _neutral_fused_op_enabled,
     _rewrite_neutral_fused_add_rmsnorm,
     _rewrite_neutral_fused_qk_norm_rope,
+    _rewrite_neutral_fused_softmax_topk,
+    _rewrite_neutral_fused_swiglu,
     _rmsnorm_callee_scalar_operands,
 )
 
@@ -46,6 +54,7 @@ torch = pytest.importorskip("torch")
 
 REPO = Path(__file__).resolve().parent.parent
 QWEN3_AXON = REPO / "synapse" / "models" / "qwen3" / "generic-qwen3.axon"
+QWEN3_MOE_AXON = REPO / "synapse" / "models" / "qwen3-moe" / "generic-qwen3-moe.axon"
 
 TENSOR_T = TypeTensor("Tensor", ("B", "S", "D"))
 QK_T = TypeTensor("Tensor", ("B", "H", "S", "R"))
@@ -933,3 +942,734 @@ def _qk_fused_nodes(program: GraphProgram):
         for node in module.nodes
         if node.op.name == _FUSED_QK_NORM_ROPE_OP
     ]
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: ``_fused_swiglu`` + ``_fused_softmax_topk`` — activation + router
+# ---------------------------------------------------------------------------
+
+
+GATE_T = TypeTensor("Tensor", ("B", "S", "F"))
+UP_T = GATE_T
+LOGITS_T = TypeTensor("Tensor", ("B", "S", "E"))
+WEIGHTS_T = TypeTensor("Tensor", ("B", "S", "MK"))
+DIM_T = TypeDim()
+K_REF = GraphValueRef("MK", DIM_T, None)
+
+
+def _dim_ref(name: str) -> GraphValueRef:
+    return GraphValueRef(name, DIM_T, None)
+
+
+def _typed_ref(name: str, t: TypeExpr) -> GraphValueRef:
+    return GraphValueRef(name, t, t.dims if isinstance(t, TypeTensor) else None)
+
+
+def _typed_value(name: str, t: TypeExpr) -> GraphValue:
+    # tuple-typed values (multi-output bodies) carry no dims
+    return GraphValue(name, t, t.dims if isinstance(t, TypeTensor) else None)
+
+
+def _typed_node(id, op, inputs, output_name, source_module, type_expr, output_count=1):
+    """Build a node with honest types.
+
+    ``output_count == 1``: one output named ``output_name`` typed ``type_expr``
+    (which may be a ``TypeTuple`` for tuple-valued bodies — those carry no
+    dims). ``output_count == 2``: ``output_name`` is ``(name, type)`` pairs
+    and the node type is their ``TypeTuple`` (the multi-output call shape).
+    """
+    if output_count == 1:
+        outputs = (_typed_value(output_name, type_expr),)
+        node_type = type_expr
+    else:
+        outputs = tuple(_typed_value(name, t) for name, t in output_name)
+        node_type = TypeTuple(tuple(t for _, t in output_name))
+    return GraphNode(
+        id=id,
+        op=GraphOp(op),
+        inputs=tuple(inputs),
+        attrs={},
+        outputs=outputs,
+        source_module=source_module,
+        type_expr=node_type,
+        dims=None,
+    )
+
+
+def _swiglu_synthetic_program(
+    *,
+    inline_silu=False,
+    both_silu=False,
+    extra_consumer=False,
+    break_callee_body=False,
+    broadcast=False,
+):
+    """A minimal graph with one ``silu(gate) * up`` site in main."""
+    silu_body_nodes = (
+        _typed_node("silu:0", "_activations_silu", (_typed_ref("x", GATE_T),), "y", "Activations.silu", GATE_T),
+    )
+    if break_callee_body:
+        silu_body_nodes = (
+            silu_body_nodes[0],
+            _typed_node("silu:1", "core.alias", (_typed_ref("y", GATE_T),), "y2", "Activations.silu", GATE_T),
+        )
+    silu_module = GraphModule(
+        name="Activations.silu",
+        inputs=(_typed_value("x", GATE_T),),
+        outputs=(_typed_ref("y", GATE_T),),
+        output_names=("y",),
+        nodes=silu_body_nodes,
+    )
+    up_type = UP_T if not broadcast else TypeTensor("Tensor", ("B", "S", "F2"))
+    main_nodes = []
+    if inline_silu:
+        main_nodes.append(
+            _typed_node("main:0", "_activations_silu", (_typed_ref("g", GATE_T),), "s", "main", GATE_T)
+        )
+    else:
+        main_nodes.append(
+            _typed_node("main:0", "Activations.silu", (_typed_ref("g", GATE_T),), "s", "main", GATE_T)
+        )
+        if both_silu:
+            main_nodes.append(
+                _typed_node("main:0b", "Activations.silu", (_typed_ref("u_src", GATE_T),), "s2", "main", GATE_T)
+            )
+    mul_inputs = (
+        _typed_ref("s", GATE_T),
+        _typed_ref("s2", GATE_T) if both_silu else _typed_ref("u", up_type),
+    )
+    main_nodes.append(
+        _typed_node("main:1", "_mul", mul_inputs, "m", "main", GATE_T)
+    )
+    main_nodes.append(
+        _typed_node("main:2", "core.alias", (_typed_ref("m", GATE_T),), "out", "main", GATE_T)
+    )
+    if extra_consumer:
+        main_nodes.append(
+            _typed_node("main:2b", "core.alias", (_typed_ref("s", GATE_T),), "s_alias", "main", GATE_T)
+        )
+    main = GraphModule(
+        name="main",
+        inputs=(
+            _typed_value("g", GATE_T),
+            _typed_value("u", up_type),
+            _typed_value("u_src", GATE_T),
+        ),
+        outputs=(_typed_ref("out", GATE_T),),
+        output_names=("out",),
+        nodes=tuple(main_nodes),
+    )
+    return GraphProgram(modules=(main, silu_module), main_module="main", pragmas={})
+
+
+def _with_stage3_declared():
+    import synapse.axon.graph_ir.optimize as optimize_module
+
+    previous = optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET
+    optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {
+        **previous,
+        "codegen2-torch": previous.get("codegen2-torch", frozenset())
+        | {_FUSED_SWIGLU_OP, _FUSED_SOFTMAX_TOPK_OP},
+    }
+
+    def restore():
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = previous
+
+    return restore
+
+
+def _swiglu_fused_nodes(program: GraphProgram):
+    return [
+        node
+        for module in program.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_SWIGLU_OP
+    ]
+
+
+def test_swiglu_fires_and_keeps_mul_output() -> None:
+    restore = _with_stage3_declared()
+    try:
+        program = _swiglu_synthetic_program()
+        fused = _rewrite_neutral_fused_swiglu(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _swiglu_fused_nodes(fused)
+    assert len(nodes) == 1
+    node = nodes[0]
+    assert [operand.name for operand in node.inputs] == ["g", "u"]
+    assert [value.name for value in node.outputs] == ["m"]
+    assert node.type_expr == GATE_T
+    # id/position of the deleted mul node are kept; the silu call is gone
+    assert node.id == "main:1"
+    main = next(module for module in fused.modules if module.name == "main")
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_SWIGLU_OP,
+        "core.alias",
+    ]
+    # the trailing consumer still reads the mul output by name
+    assert [operand.name for operand in main.nodes[1].inputs] == ["m"]
+
+
+def test_swiglu_inert_without_target_or_declaration() -> None:
+    program = _swiglu_synthetic_program()
+    assert _rewrite_neutral_fused_swiglu(program, target=None) is program
+    assert not _neutral_fused_op_enabled(None, _FUSED_SWIGLU_OP)
+    import synapse.axon.graph_ir.optimize as optimize_module
+
+    restore = _with_stage3_declared()
+    try:
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {}
+        other = _swiglu_synthetic_program()
+        assert (
+            _rewrite_neutral_fused_swiglu(other, target="codegen2-torch") is other
+        )
+    finally:
+        restore()
+
+
+def test_swiglu_fires_on_inlined_silu() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_swiglu(
+            _swiglu_synthetic_program(inline_silu=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    nodes = _swiglu_fused_nodes(fused)
+    assert len(nodes) == 1
+    assert [operand.name for operand in nodes[0].inputs] == ["g", "u"]
+
+
+def test_swiglu_skips_when_both_sides_are_silu() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_swiglu(
+            _swiglu_synthetic_program(both_silu=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _swiglu_fused_nodes(fused) == []
+
+
+def test_swiglu_skips_silu_with_other_consumers() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_swiglu(
+            _swiglu_synthetic_program(extra_consumer=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _swiglu_fused_nodes(fused) == []
+
+
+def test_swiglu_skips_unexpected_callee_body() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_swiglu(
+            _swiglu_synthetic_program(break_callee_body=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _swiglu_fused_nodes(fused) == []
+
+
+def test_swiglu_skips_broadcast_shapes() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_swiglu(
+            _swiglu_synthetic_program(broadcast=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _swiglu_fused_nodes(fused) == []
+
+
+def _router_synthetic_program(
+    *,
+    folded_div=True,
+    wrong_window=False,
+    extra_values_consumer=False,
+    no_div=False,
+    formal_k=False,
+    break_topk_body=False,
+    k_literal=False,
+):
+    """A minimal graph with one ``softmax -> topk -> renormalize`` site.
+
+    Mirrors the compiled ``softmax_topk_router`` shape: canonical
+    ``Tensor.softmax``/``Tensor.topk``/``Tensor.cumsum``/``Tensor.slice``
+    callee bodies, the topk callee returning one tuple-typed output the call
+    site unpacks, and the renormalizing divide either node-shaped or folded
+    into the downstream ``cast_like`` operand. ``k_literal=True`` binds the
+    top-k as a literal (the constant-folded shape: the slice window becomes
+    ``k-1``/``k`` literals and no k-minus-one node exists) so the fused node
+    can be executed without a dim-global binding.
+    """
+    softmax_module = GraphModule(
+        name="Tensor.softmax",
+        inputs=(_typed_value("x", LOGITS_T),),
+        outputs=(_typed_ref("y", LOGITS_T),),
+        output_names=("y",),
+        nodes=(
+            _typed_node(
+                "softmax:0",
+                "_softmax",
+                (
+                    _typed_ref("x", LOGITS_T),
+                    GraphLiteral(value=-1, type_expr=DIM_T),
+                    GraphLiteral(value="float32", type_expr=TypeString()),
+                ),
+                "y",
+                "Tensor.softmax",
+                LOGITS_T,
+            ),
+        ),
+    )
+    weights_type = WEIGHTS_T
+    topk_inputs = 1 if not formal_k else 2
+    if k_literal:
+        k_operand: GraphOperand = GraphLiteral(value=3, type_expr=DIM_T)
+        start_operand: GraphOperand = GraphLiteral(value=2, type_expr=DIM_T)
+        end_operand: GraphOperand = GraphLiteral(value=3, type_expr=DIM_T)
+    else:
+        k_operand = K_REF
+        start_operand = None  # built per-site below
+        end_operand = K_REF
+    topk_body_inputs = [
+        _typed_ref("x", LOGITS_T),
+        _dim_ref("k") if formal_k else k_operand,
+        GraphLiteral(value=-1, type_expr=DIM_T),
+        GraphLiteral(value=True, type_expr=TypeBool()),
+        GraphLiteral(value=False, type_expr=TypeBool()),
+    ]
+    if break_topk_body:
+        topk_body_inputs[4] = GraphLiteral(value=True, type_expr=TypeBool())
+    topk_module = GraphModule(
+        name="Tensor.topk",
+        inputs=tuple(
+            _typed_value(name, t)
+            for name, t in (("x", LOGITS_T), ("k", DIM_T))[:topk_inputs]
+        ),
+        outputs=(_typed_ref("_v1", TypeTuple((weights_type, weights_type))),),
+        output_names=("_v1",),
+        nodes=(
+            _typed_node(
+                "topk:0",
+                "_topk",
+                tuple(topk_body_inputs),
+                "_v1",
+                "Tensor.topk",
+                TypeTuple((weights_type, weights_type)),
+            ),
+        ),
+    )
+    cumsum_module = GraphModule(
+        name="Tensor.cumsum",
+        inputs=(_typed_value("x", weights_type),),
+        outputs=(_typed_ref("y", weights_type),),
+        output_names=("y",),
+        nodes=(
+            _typed_node(
+                "cumsum:0",
+                "_cumsum",
+                (_typed_ref("x", weights_type), GraphLiteral(value=-1, type_expr=DIM_T)),
+                "y",
+                "Tensor.cumsum",
+                weights_type,
+            ),
+        ),
+    )
+    slice_module = GraphModule(
+        name="Tensor.slice",
+        inputs=(
+            _typed_value("x", weights_type),
+            _typed_value("start", DIM_T),
+            _typed_value("end", DIM_T),
+        ),
+        outputs=(_typed_ref("y", weights_type),),
+        output_names=("y",),
+        nodes=(
+            _typed_node(
+                "slice:0",
+                "_slice",
+                (
+                    _typed_ref("x", weights_type),
+                    GraphLiteral(value=-1, type_expr=DIM_T),
+                    _dim_ref("start"),
+                    _dim_ref("end"),
+                ),
+                "y",
+                "Tensor.slice",
+                weights_type,
+            ),
+        ),
+    )
+    main_nodes = [
+        _typed_node("main:0", "Tensor.softmax", (_typed_ref("logits", LOGITS_T),), "_v3", "main", LOGITS_T),
+        _typed_node(
+            "main:1",
+            "Tensor.topk",
+            (_typed_ref("_v3", LOGITS_T),) + ((_dim_ref("MK"),) if formal_k else ()),
+            (("_v4", weights_type), ("_v5", weights_type)),
+            "main",
+            None,
+            output_count=2,
+        ),
+    ]
+    if no_div:
+        main_nodes.append(
+            _typed_node("main:2", "Tensor.cast_like", (_typed_ref("_v4", weights_type), _typed_ref("x", GATE_T)), "_v9", "main", weights_type)
+        )
+    else:
+        main_nodes.append(
+            _typed_node("main:2", "Tensor.cumsum", (_typed_ref("_v4", weights_type),), "_v6", "main", weights_type)
+        )
+        if k_literal:
+            start = start_operand
+            end = end_operand
+        else:
+            main_nodes.append(
+                _typed_node(
+                    "main:3",
+                    "core.binary.-",
+                    (K_REF, GraphLiteral(value=1, type_expr=TypeInt())),
+                    "_v7",
+                    "main",
+                    DIM_T,
+                )
+            )
+            start = _dim_ref("MK") if wrong_window else _typed_ref("_v7", DIM_T)
+            end = K_REF
+        main_nodes.append(
+            _typed_node(
+                "main:4",
+                "Tensor.slice",
+                (_typed_ref("_v6", weights_type), start, end),
+                "_v8",
+                "main",
+                weights_type,
+            )
+        )
+        if folded_div:
+            divide = GraphExpr(
+                op=GraphOp("core.binary./"),
+                inputs=(_typed_ref("_v4", weights_type), _typed_ref("_v8", weights_type)),
+                attrs={},
+                type_expr=weights_type,
+            )
+            # Executable (k_literal) programs face the emitter/interpreter
+            # directly, so the cast site is the builtin's inlined
+            # ``_cast_like`` primitive: this synthetic program keeps every
+            # callee single-use, the optimizer prunes those modules, and a
+            # ``Tensor.cast_like`` call would dangle without its module (real
+            # graphs keep the module because cast_like has many callers).
+            cast_op = "_cast_like" if k_literal else "Tensor.cast_like"
+            main_nodes.append(
+                _typed_node("main:5", cast_op, (divide, _typed_ref("x", GATE_T)), "_v9", "main", weights_type)
+            )
+        else:
+            main_nodes.append(
+                _typed_node(
+                    "main:5",
+                    "core.binary./",
+                    (_typed_ref("_v4", weights_type), _typed_ref("_v8", weights_type)),
+                    "_vd",
+                    "main",
+                    weights_type,
+                )
+            )
+            main_nodes.append(
+                _typed_node("main:6", "Tensor.cast_like", (_typed_ref("_vd", weights_type), _typed_ref("x", GATE_T)), "_v9", "main", weights_type)
+            )
+    main_nodes.append(
+        _typed_node("main:7", "core.alias", (_typed_ref("_v9", weights_type),), "out_w", "main", weights_type)
+    )
+    main_nodes.append(
+        _typed_node("main:8", "core.alias", (_typed_ref("_v5", weights_type),), "out_i", "main", weights_type)
+    )
+    if extra_values_consumer:
+        main_nodes.append(
+            _typed_node("main:8b", "core.alias", (_typed_ref("_v4", weights_type),), "_v4_alias", "main", weights_type)
+        )
+    main = GraphModule(
+        name="main",
+        inputs=(
+            _typed_value("logits", LOGITS_T),
+            _typed_value("x", GATE_T),
+        ),
+        outputs=(_typed_ref("out_w", weights_type), _typed_ref("out_i", weights_type)),
+        output_names=("out_w", "out_i"),
+        nodes=tuple(main_nodes),
+    )
+    modules = [main, softmax_module, topk_module, cumsum_module, slice_module]
+    return GraphProgram(modules=tuple(modules), main_module="main", pragmas={})
+
+
+def _softmax_topk_fused_nodes(program: GraphProgram):
+    return [
+        node
+        for module in program.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_SOFTMAX_TOPK_OP
+    ]
+
+
+def test_softmax_topk_fires_and_keeps_both_outputs() -> None:
+    restore = _with_stage3_declared()
+    try:
+        program = _router_synthetic_program()
+        fused = _rewrite_neutral_fused_softmax_topk(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _softmax_topk_fused_nodes(fused)
+    assert len(nodes) == 1
+    node = nodes[0]
+    # logits + the carriable top-k scalar; both original outputs kept
+    assert [operand.name for operand in node.inputs] == ["logits", "MK"]
+    assert [value.name for value in node.outputs] == ["_v4", "_v5"]
+    assert isinstance(node.type_expr, TypeTuple)
+    assert node.id == "main:1"
+    main = next(module for module in fused.modules if module.name == "main")
+    # softmax/cumsum/slice/div are gone; the k-minus-one node is NOT consumed
+    # by the pass (it only verified the slice window against it) and stays
+    # until dead-temp elimination removes it on the next optimizer iteration;
+    # the div consumer now reads the fused weights output directly
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_SOFTMAX_TOPK_OP,
+        "core.binary.-",
+        "Tensor.cast_like",
+        "core.alias",
+        "core.alias",
+    ]
+    cast_like = main.nodes[2]
+    assert [operand.name for operand in cast_like.inputs] == ["_v4", "x"]
+
+
+def test_softmax_topk_fires_on_node_shaped_div() -> None:
+    restore = _with_stage3_declared()
+    try:
+        program = _router_synthetic_program(folded_div=False)
+        fused = _rewrite_neutral_fused_softmax_topk(program, target="codegen2-torch")
+    finally:
+        restore()
+    nodes = _softmax_topk_fused_nodes(fused)
+    assert len(nodes) == 1
+    main = next(module for module in fused.modules if module.name == "main")
+    assert [n.op.name for n in main.nodes] == [
+        _FUSED_SOFTMAX_TOPK_OP,
+        "core.binary.-",
+        "Tensor.cast_like",
+        "core.alias",
+        "core.alias",
+    ]
+    assert [operand.name for operand in main.nodes[2].inputs] == ["_v4", "x"]
+
+
+def test_softmax_topk_inert_without_target_or_declaration() -> None:
+    program = _router_synthetic_program()
+    assert _rewrite_neutral_fused_softmax_topk(program, target=None) is program
+    assert not _neutral_fused_op_enabled(None, _FUSED_SOFTMAX_TOPK_OP)
+    import synapse.axon.graph_ir.optimize as optimize_module
+
+    restore = _with_stage3_declared()
+    try:
+        optimize_module._NEUTRAL_FUSED_OPS_BY_TARGET = {}
+        other = _router_synthetic_program()
+        assert (
+            _rewrite_neutral_fused_softmax_topk(other, target="codegen2-torch")
+            is other
+        )
+    finally:
+        restore()
+
+
+def test_softmax_topk_skips_wrong_slice_window() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_softmax_topk(
+            _router_synthetic_program(wrong_window=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _softmax_topk_fused_nodes(fused) == []
+
+
+def test_softmax_topk_skips_when_weights_have_other_consumers() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_softmax_topk(
+            _router_synthetic_program(extra_values_consumer=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _softmax_topk_fused_nodes(fused) == []
+
+
+def test_softmax_topk_skips_without_normalization() -> None:
+    # a topk WITHOUT the renormalizing divide never matches: the fused op
+    # always renormalizes, so fusing would change semantics
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_softmax_topk(
+            _router_synthetic_program(no_div=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _softmax_topk_fused_nodes(fused) == []
+
+
+def test_softmax_topk_skips_callee_formal_k() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_softmax_topk(
+            _router_synthetic_program(formal_k=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _softmax_topk_fused_nodes(fused) == []
+
+
+def test_softmax_topk_skips_unexpected_callee_body() -> None:
+    restore = _with_stage3_declared()
+    try:
+        fused = _rewrite_neutral_fused_softmax_topk(
+            _router_synthetic_program(break_topk_body=True), target="codegen2-torch"
+        )
+    finally:
+        restore()
+    assert _softmax_topk_fused_nodes(fused) == []
+
+
+@pytest.fixture(scope="module")
+def qwen3_stage3_fused_program():
+    from server.loading import _compile_graph_program
+
+    restore = _with_stage3_declared()
+    try:
+        return _compile_graph_program(
+            QWEN3_AXON,
+            checkpoint_dir=None,
+            optimize_ast=True,
+            optimize_graph=True,
+            backend_intrinsics="codegen2-torch:__torch_paged_attention",
+        )
+    finally:
+        restore()
+
+
+@pytest.fixture(scope="module")
+def qwen3_moe_stage3_fused_program():
+    from server.loading import _compile_graph_program
+
+    restore = _with_stage3_declared()
+    try:
+        return _compile_graph_program(
+            QWEN3_MOE_AXON,
+            checkpoint_dir=None,
+            optimize_ast=True,
+            optimize_graph=True,
+            backend_intrinsics="codegen2-torch:",
+        )
+    finally:
+        restore()
+
+
+def test_swiglu_survives_the_full_optimizer(qwen3_stage3_fused_program) -> None:
+    graph, _config = qwen3_stage3_fused_program
+    fused_sites = [
+        (module.name, node)
+        for module in graph.modules
+        for node in module.nodes
+        if node.op.name == _FUSED_SWIGLU_OP
+    ]
+    # layers share one qwen3_block definition: one rewrite covers all callsites
+    assert [name for name, _node in fused_sites] == ["qwen3_block"]
+    for _name, node in fused_sites:
+        assert len(node.outputs) == 1
+        assert node.type_expr == node.outputs[0].type_expr
+        assert [operand.name for operand in node.inputs] == ["g", "u"]
+    block = next(module for module in graph.modules if module.name == "qwen3_block")
+    fused = next(node for node in block.nodes if node.op.name == _FUSED_SWIGLU_OP)
+    consumers = [
+        other.op.name
+        for other in block.nodes
+        for operand in other.inputs
+        if isinstance(operand, GraphValueRef) and operand.name == fused.outputs[0].name
+    ]
+    # the fused activation feeds the down projection directly
+    assert consumers == ["NN.linear"]
+    # no silu -> mul pair is left behind in the block
+    value_to_op = {
+        output.name: node.op.name
+        for node in block.nodes
+        for output in node.outputs
+    }
+    for node in block.nodes:
+        if node.op.name in {"_mul", "core.binary.*"}:
+            for operand in node.inputs:
+                if isinstance(operand, GraphValueRef):
+                    assert value_to_op.get(operand.name) != "Activations.silu"
+
+
+def test_qwen3_moe_serving_graph_fuses_router_and_swiglu(
+    qwen3_moe_stage3_fused_program,
+) -> None:
+    graph, _config = qwen3_moe_stage3_fused_program
+    modules = {module.name: module for module in graph.modules}
+    dense_sites = [
+        node for node in modules["dense_ffn"].nodes if node.op.name == _FUSED_SWIGLU_OP
+    ]
+    sparse_sites = [
+        node for node in modules["sparse_ffn"].nodes if node.op.name == _FUSED_SWIGLU_OP
+    ]
+    router_sites = [
+        node
+        for node in modules["sparse_ffn"].nodes
+        if node.op.name == _FUSED_SOFTMAX_TOPK_OP
+    ]
+    assert len(dense_sites) == 1 and len(sparse_sites) == 1
+    assert len(router_sites) == 1
+    for site in (*dense_sites, *sparse_sites):
+        assert len(site.inputs) == 2
+        assert all(isinstance(operand, GraphValueRef) for operand in site.inputs)
+        assert site.inputs[0].type_expr == site.inputs[1].type_expr
+    router = router_sites[0]
+    # logits feed the fused op; k arrives as the artifact's MK dim global
+    assert [operand.name for operand in router.inputs] == ["_v2", "MK"]
+    assert [value.name for value in router.outputs] == ["_v4", "_v5"]
+    # the renormalizing divide is gone: cast_like reads the fused weights
+    cast_like = next(
+        node
+        for node in modules["sparse_ffn"].nodes
+        if node.op.name == "Tensor.cast_like"
+    )
+    assert [type(operand).__name__ for operand in cast_like.inputs] == [
+        "GraphValueRef",
+        "GraphValueRef",
+    ]
+    # no softmax -> topk -> cumsum -> slice chain is left behind
+    ops = [node.op.name for node in modules["sparse_ffn"].nodes]
+    assert "Tensor.softmax" not in ops
+    assert "Tensor.topk" not in ops
+    assert "Tensor.cumsum" not in ops
+    assert "Tensor.slice" not in ops
+    # and the folded divide expression operand is gone with it
+    for node in modules["sparse_ffn"].nodes:
+        for operand in node.inputs:
+            if isinstance(operand, GraphExpr):
+                assert operand.op.name != "core.binary./"
+
+
+def test_softmax_topk_renormalization_is_order_independent() -> None:
+    # the builtin's cumsum[..., k-1:k] denominator is the sum of ALL k
+    # selected values regardless of the topk output ordering — pin that
+    # property the fused op relies on
+    gen = torch.Generator().manual_seed(17)
+    values = torch.rand(4, 8, generator=gen)
+    for perm in ((0, 1, 2, 3, 4, 5, 6, 7), (7, 3, 5, 1, 6, 0, 2, 4)):
+        permuted = values[..., list(perm)]
+        assert torch.equal(
+            torch.cumsum(permuted, dim=-1)[..., 7:8],
+            torch.cumsum(values, dim=-1)[..., 7:8],
+        )

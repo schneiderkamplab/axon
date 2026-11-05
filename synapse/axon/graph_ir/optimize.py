@@ -323,6 +323,8 @@ def _backend_intrinsic_enabled(enabled: frozenset[str], name: str) -> bool:
 # support, never ahead of it.
 _FUSED_ADD_RMSNORM_OP = "_fused_add_rmsnorm"
 _FUSED_QK_NORM_ROPE_OP = "_fused_qk_norm_rope"
+_FUSED_SWIGLU_OP = "_fused_swiglu"
+_FUSED_SOFTMAX_TOPK_OP = "_fused_softmax_topk"
 
 _NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {
     "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP, _FUSED_QK_NORM_ROPE_OP}),
@@ -6364,6 +6366,726 @@ def _fused_qk_norm_rope_from_rope_call(
         eps=eps_q,
         cast_float=cast_q,
     ), frozenset.union(consumed_q, consumed_k)
+
+
+_MUL_FUSED_OPS = frozenset({"_mul", "core.binary.*"})
+
+
+def _silu_site_from_value(
+    value_name: str,
+    mul_node: GraphNode,
+    *,
+    producers: Mapping[str, GraphNode],
+    consumers: Mapping[str, list[GraphNode]],
+    node_positions: Mapping[str, int],
+    modules_by_name: Mapping[str, GraphModule],
+) -> tuple[GraphOperand, str] | None:
+    """Resolve one silu site feeding a swiglu mul; ``None`` leaves it unfused.
+
+    Two shapes match, mirroring the other neutral fused-op passes: the
+    canonical ``Activations.silu`` call (callee body verified to be a single
+    ``_activations_silu`` over the module input) and the inlined
+    ``_activations_silu`` primitive node the optimizer leaves behind for
+    small callees. The resolved value must have the mul as its sole consumer,
+    and the silu must run before it. Returns ``(gate_operand, producer_id)``.
+    """
+    producer = producers.get(value_name)
+    if producer is None or producer.id == mul_node.id:
+        return None
+    if len(consumers.get(value_name, ())) != 1:
+        return None
+    if node_positions[producer.id] >= node_positions[mul_node.id]:
+        return None
+    if producer.op.name == "Activations.silu" or producer.op.name.startswith(
+        "Activations.silu__"
+    ):
+        if len(producer.inputs) != 1 or len(producer.outputs) != 1:
+            return None
+        silu_module = modules_by_name.get(producer.op.name)
+        if silu_module is None or len(silu_module.nodes) != 1 or len(silu_module.inputs) != 1:
+            return None
+        body = silu_module.nodes[0]
+        if body.op.name != "_activations_silu" or len(body.inputs) != 1 or len(body.outputs) != 1:
+            return None
+        if not isinstance(body.inputs[0], GraphValueRef):
+            return None
+        if body.inputs[0].name != silu_module.inputs[0].name:
+            return None
+        return producer.inputs[0], producer.id
+    if producer.op.name == "_activations_silu":
+        if len(producer.inputs) != 1 or len(producer.outputs) != 1:
+            return None
+        return producer.inputs[0], producer.id
+    return None
+
+
+def _fused_swiglu_node(
+    mul_node: GraphNode,
+    *,
+    gate_operand: GraphOperand,
+    up_operand: GraphOperand,
+) -> GraphNode:
+    """Build the fused node replacing the swiglu ``mul``.
+
+    It keeps the mul node's id, position, and single output, so the
+    down-projection consumer stays valid without reference rewiring; the
+    silu call becomes dead and is removed by dead-temp elimination on the
+    following optimizer iteration.
+    """
+    return GraphNode(
+        id=mul_node.id,
+        op=GraphOp(_FUSED_SWIGLU_OP),
+        inputs=(gate_operand, up_operand),
+        attrs={},
+        outputs=mul_node.outputs,
+        source_module=mul_node.source_module,
+        type_expr=mul_node.type_expr,
+        dims=mul_node.dims,
+    )
+
+
+def _rewrite_neutral_fused_swiglu(graph: GraphProgram, *, target: str | None) -> GraphProgram:
+    """Fuse ``silu(gate) * up`` muls into ``_fused_swiglu``.
+
+    Neutral fused-op pass: matches the typed structure of a binary mul with
+    exactly one silu-produced operand — the swiglu activation of every dense
+    and grouped-expert FFN — and replaces the mul with a single
+    ``_fused_swiglu(gate, up)`` node. Fires only for targets that declare the
+    op (``_NEUTRAL_FUSED_OPS_BY_TARGET``); every unmatched site keeps its
+    decomposition so any backend can lower it. ``silu(a) * silu(b)`` and
+    broadcast-shaped operand pairs do not match and stay decomposed.
+
+    Scheduled after the backend-intrinsic phases so opt-in backend-specific
+    fusions (the ``__torch_*_swiglu_ffn`` family) claim overlapping sites
+    first; this pass only takes what no intrinsic consumed.
+    """
+    if not _neutral_fused_op_enabled(target, _FUSED_SWIGLU_OP):
+        return graph
+    modules_by_name = {module.name: module for module in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        node_positions = {node.id: index for index, node in enumerate(module.nodes)}
+        producers: dict[str, GraphNode] = {}
+        consumers: dict[str, list[GraphNode]] = {}
+        for node in module.nodes:
+            for value in node.outputs:
+                producers[value.name] = node
+            for operand in node.inputs:
+                if isinstance(operand, GraphValueRef):
+                    consumers.setdefault(operand.name, []).append(node)
+        consumed_ids: set[str] = set()
+        new_nodes: list[GraphNode] = []
+        module_changed = False
+        for node in module.nodes:
+            if node.id in consumed_ids:
+                continue
+            fused: GraphNode | None = None
+            if (
+                node.op.name in _MUL_FUSED_OPS
+                and len(node.outputs) == 1
+                and len(node.inputs) == 2
+            ):
+                left, right = node.inputs
+                left_site = (
+                    _silu_site_from_value(
+                        left.name,
+                        node,
+                        producers=producers,
+                        consumers=consumers,
+                        node_positions=node_positions,
+                        modules_by_name=modules_by_name,
+                    )
+                    if isinstance(left, GraphValueRef)
+                    else None
+                )
+                right_site = (
+                    _silu_site_from_value(
+                        right.name,
+                        node,
+                        producers=producers,
+                        consumers=consumers,
+                        node_positions=node_positions,
+                        modules_by_name=modules_by_name,
+                    )
+                    if isinstance(right, GraphValueRef)
+                    else None
+                )
+                # exactly one side may be a silu output: silu(a) * silu(b) is
+                # neither swiglu form, so both-sides matches stay decomposed
+                if (left_site is None) != (right_site is None):
+                    gate_site, up_operand = (
+                        (left_site, right) if left_site is not None else (right_site, left)
+                    )
+                    gate_operand, silu_id = gate_site
+                    if left.type_expr == right.type_expr:
+                        fused = _fused_swiglu_node(
+                            node,
+                            gate_operand=gate_operand,
+                            up_operand=up_operand,
+                        )
+                        consumed_ids.add(silu_id)
+            if fused is None:
+                new_nodes.append(node)
+            else:
+                module_changed = True
+                new_nodes.append(fused)
+        if consumed_ids:
+            # the matched silu may sit BEFORE the mul in module order; it was
+            # already appended by the walk — drop it here.
+            new_nodes = [n for n in new_nodes if n.id not in consumed_ids]
+        if module_changed:
+            changed = True
+            new_modules.append(replace(module, nodes=tuple(new_nodes)))
+        else:
+            new_modules.append(module)
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _operand_names_agree(left: GraphOperand, right: GraphOperand) -> bool:
+    """Structural equality for carriable scalar operands (name or literal)."""
+    if isinstance(left, GraphValueRef) and isinstance(right, GraphValueRef):
+        return left.name == right.name
+    if isinstance(left, GraphLiteral) and isinstance(right, GraphLiteral):
+        return left.value == right.value
+    return False
+
+
+def _operand_is_k_minus_one(
+    operand: GraphOperand,
+    k_operand: GraphOperand,
+    *,
+    producers: Mapping[str, GraphNode],
+) -> bool:
+    """Whether ``operand`` is structurally ``k - 1`` for the router's top-k.
+
+    The builtin normalizes by the last cumsum element (``slice(start=k-1,
+    end=k)``), so the slice window must be verified against the same ``k``
+    the top-k used. Three shapes occur: a literal (literal ``k``), a folded
+    ``k - 1`` expression, and a node computing ``k - 1``. Anything else
+    fails the check and the site stays unfused.
+    """
+    if isinstance(k_operand, GraphLiteral):
+        if not isinstance(k_operand.value, int):
+            return False
+        return (
+            isinstance(operand, GraphLiteral)
+            and isinstance(operand.value, int)
+            and operand.value == k_operand.value - 1
+        )
+    if isinstance(k_operand, GraphValueRef) and isinstance(operand, GraphExpr):
+        if operand.op.name != "core.binary.-" or len(operand.inputs) != 2:
+            return False
+        return _operand_names_agree(operand.inputs[0], k_operand) and isinstance(
+            operand.inputs[1], GraphLiteral
+        ) and operand.inputs[1].value == 1
+    if isinstance(k_operand, GraphValueRef) and isinstance(operand, GraphValueRef):
+        producer = producers.get(operand.name)
+        if producer is None or producer.op.name != "core.binary.-":
+            return False
+        if len(producer.inputs) != 2 or len(producer.outputs) != 1:
+            return False
+        return _operand_names_agree(producer.inputs[0], k_operand) and isinstance(
+            producer.inputs[1], GraphLiteral
+        ) and producer.inputs[1].value == 1
+    return False
+
+
+def _softmax_site_operand(
+    node: GraphNode,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+) -> GraphOperand | None:
+    """The logits operand of a canonical fp32 last-dim softmax site.
+
+    Two shapes: the canonical ``Tensor.softmax`` call (callee body verified)
+    and the inlined ``_softmax`` primitive node the optimizer leaves behind
+    for single-callsite modules. ``None`` leaves the site unfused.
+    """
+    if node.op.name == "_softmax":
+        if len(node.inputs) != 3 or len(node.outputs) != 1:
+            return None
+        if not isinstance(node.inputs[0], GraphValueRef):
+            return None
+        dim_operand, dtype_operand = node.inputs[1], node.inputs[2]
+        if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+            return None
+        if not (isinstance(dtype_operand, GraphLiteral) and dtype_operand.value == "float32"):
+            return None
+        return node.inputs[0]
+    if not (
+        node.op.name == "Tensor.softmax"
+        or node.op.name.startswith("Tensor.softmax__")
+    ):
+        return None
+    if len(node.inputs) != 1 or len(node.outputs) != 1:
+        return None
+    if not isinstance(node.inputs[0], GraphValueRef):
+        return None
+    softmax_module = modules_by_name.get(node.op.name)
+    if softmax_module is None or len(softmax_module.nodes) != 1 or len(softmax_module.inputs) != 1:
+        return None
+    body = softmax_module.nodes[0]
+    if body.op.name != "_softmax" or len(body.inputs) != 3:
+        return None
+    if not isinstance(body.inputs[0], GraphValueRef):
+        return None
+    if body.inputs[0].name != softmax_module.inputs[0].name:
+        return None
+    dim_operand, dtype_operand = body.inputs[1], body.inputs[2]
+    if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+        return None
+    if not (isinstance(dtype_operand, GraphLiteral) and dtype_operand.value == "float32"):
+        return None
+    return node.inputs[0]
+
+
+def _cumsum_site_operand(
+    node: GraphNode,
+    *,
+    input_name: str,
+    modules_by_name: Mapping[str, GraphModule],
+) -> bool:
+    """Whether ``node`` is a canonical last-dim cumsum over ``input_name``."""
+    if node.op.name == "_cumsum":
+        if len(node.inputs) != 2 or len(node.outputs) != 1:
+            return False
+        if not isinstance(node.inputs[0], GraphValueRef):
+            return False
+        if node.inputs[0].name != input_name:
+            return False
+        dim_operand = node.inputs[1]
+        return isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1
+    if not (
+        node.op.name == "Tensor.cumsum"
+        or node.op.name.startswith("Tensor.cumsum__")
+    ):
+        return False
+    if len(node.inputs) != 1 or len(node.outputs) != 1:
+        return False
+    if not isinstance(node.inputs[0], GraphValueRef):
+        return False
+    if node.inputs[0].name != input_name:
+        return False
+    cumsum_module = modules_by_name.get(node.op.name)
+    if cumsum_module is None or len(cumsum_module.nodes) != 1 or len(cumsum_module.inputs) != 1:
+        return False
+    body = cumsum_module.nodes[0]
+    if body.op.name != "_cumsum" or len(body.inputs) != 2:
+        return False
+    if not isinstance(body.inputs[0], GraphValueRef):
+        return False
+    if body.inputs[0].name != cumsum_module.inputs[0].name:
+        return False
+    dim_operand = body.inputs[1]
+    return isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1
+
+
+def _slice_site_operands(
+    node: GraphNode,
+    *,
+    input_name: str,
+    modules_by_name: Mapping[str, GraphModule],
+) -> tuple[GraphOperand, GraphOperand] | None:
+    """The ``(start, end)`` operands of a canonical last-dim slice of ``input_name``."""
+    if node.op.name == "_slice":
+        if len(node.inputs) != 4 or len(node.outputs) != 1:
+            return None
+        if not isinstance(node.inputs[0], GraphValueRef):
+            return None
+        if node.inputs[0].name != input_name:
+            return None
+        dim_operand = node.inputs[1]
+        if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+            return None
+        return node.inputs[2], node.inputs[3]
+    if not (
+        node.op.name == "Tensor.slice"
+        or node.op.name.startswith("Tensor.slice__")
+    ):
+        return None
+    if len(node.inputs) != 3 or len(node.outputs) != 1:
+        return None
+    if not isinstance(node.inputs[0], GraphValueRef):
+        return None
+    if node.inputs[0].name != input_name:
+        return None
+    slice_module = modules_by_name.get(node.op.name)
+    if slice_module is None or len(slice_module.nodes) != 1 or len(slice_module.inputs) != 3:
+        return None
+    body = slice_module.nodes[0]
+    if body.op.name != "_slice" or len(body.inputs) != 4:
+        return None
+    if not isinstance(body.inputs[0], GraphValueRef):
+        return None
+    if body.inputs[0].name != slice_module.inputs[0].name:
+        return None
+    dim_operand = body.inputs[1]
+    if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+        return None
+    # the window values live at the CALL SITE (the body's start/end are
+    # callee formals bound to them)
+    return node.inputs[1], node.inputs[2]
+
+
+def _topk_site_k_operand(
+    topk_node: GraphNode,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+) -> GraphOperand | None:
+    """The k operand of a canonical unsorted largest-k last-dim topk site.
+
+    Two shapes: the canonical ``Tensor.topk`` call (callee body verified —
+    the callee's ``(values, indices)`` return may be formalized as one
+    tuple-typed output the call site unpacks) and the inlined ``_topk``
+    primitive node with the same five-input contract. ``None`` leaves the
+    site unfused; a callee-formal k would dangle in the caller.
+    """
+    if topk_node.op.name == "_topk":
+        if len(topk_node.inputs) != 5 or len(topk_node.outputs) != 2:
+            return None
+        if not isinstance(topk_node.inputs[0], GraphValueRef):
+            return None
+        dim_operand, largest_operand, sorted_operand = (
+            topk_node.inputs[2],
+            topk_node.inputs[3],
+            topk_node.inputs[4],
+        )
+        if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+            return None
+        if not (isinstance(largest_operand, GraphLiteral) and largest_operand.value is True):
+            return None
+        if not (isinstance(sorted_operand, GraphLiteral) and sorted_operand.value is False):
+            return None
+        k_operand = topk_node.inputs[1]
+        if not isinstance(k_operand, GraphLiteral | GraphValueRef):
+            return None
+        return k_operand
+    if not (
+        topk_node.op.name == "Tensor.topk"
+        or topk_node.op.name.startswith("Tensor.topk__")
+    ):
+        return None
+    if len(topk_node.inputs) != 1 or len(topk_node.outputs) != 2:
+        return None
+    if not isinstance(topk_node.inputs[0], GraphValueRef):
+        return None
+    topk_module = modules_by_name.get(topk_node.op.name)
+    if (
+        topk_module is None
+        or len(topk_module.nodes) != 1
+        or len(topk_module.inputs) != 1
+        or len(topk_module.outputs) != 1
+    ):
+        return None
+    body = topk_module.nodes[0]
+    if body.op.name != "_topk" or len(body.inputs) != 5:
+        return None
+    # the callee body may formalize the (values, indices) return as one
+    # tuple-typed output (the call site unpacks it) or as two outputs
+    if len(body.outputs) == 1:
+        if not isinstance(body.outputs[0].type_expr, TypeTuple):
+            return None
+    elif len(body.outputs) != 2:
+        return None
+    if not isinstance(body.inputs[0], GraphValueRef):
+        return None
+    if body.inputs[0].name != topk_module.inputs[0].name:
+        return None
+    dim_operand, largest_operand, sorted_operand = body.inputs[2], body.inputs[3], body.inputs[4]
+    if not (isinstance(dim_operand, GraphLiteral) and dim_operand.value == -1):
+        return None
+    if not (isinstance(largest_operand, GraphLiteral) and largest_operand.value is True):
+        return None
+    if not (isinstance(sorted_operand, GraphLiteral) and sorted_operand.value is False):
+        return None
+    k_operand = body.inputs[1]
+    callee_params = {value.name for value in topk_module.inputs}
+    if isinstance(k_operand, GraphValueRef) and k_operand.name in callee_params:
+        return None  # a callee formal would dangle in the caller
+    if not isinstance(k_operand, GraphLiteral | GraphValueRef):
+        return None
+    return k_operand
+
+
+def _softmax_topk_site_from_topk_call(
+    topk_node: GraphNode,
+    module: GraphModule,
+    *,
+    producers: Mapping[str, GraphNode],
+    consumers: Mapping[str, list[GraphNode]],
+    node_positions: Mapping[str, int],
+    modules_by_name: Mapping[str, GraphModule],
+) -> tuple[GraphOperand, GraphOperand, list[tuple[GraphNode, int]], frozenset[str]] | None:
+    """Resolve the router glue chain behind a canonical topk site.
+
+    Matches the ``softmax_topk_router`` shape: ``softmax(logits, -1, fp32)``
+    -> ``topk(probs, k, -1, largest, unsorted)`` -> a renormalization of the
+    selected weights by their own sum, expressed either as a
+    ``cumsum -> slice(k-1, k) -> divide`` node chain or with the divide
+    folded into a downstream expression operand (what the optimizer leaves
+    behind). Every site accepts both its canonical call shape and the
+    inlined primitive shape. Returns ``(logits_operand, k_operand,
+    operand_rewrites, consumed_ids)`` where each rewrite is a
+    ``(node, input_index)`` whose operand becomes a reference to the fused
+    weights output. ``None`` leaves the site unfused — in particular a
+    top-k WITHOUT the renormalizing divide never matches, because the fused
+    op always renormalizes.
+    """
+    k_operand = _topk_site_k_operand(topk_node, modules_by_name=modules_by_name)
+    if k_operand is None:
+        return None
+    if not isinstance(topk_node.inputs[0], GraphValueRef):
+        return None
+
+    # softmax site: the topk input's sole producer, canonical body
+    softmax_name = topk_node.inputs[0].name
+    softmax_node = producers.get(softmax_name)
+    if softmax_node is None or softmax_node.id == topk_node.id:
+        return None
+    if len(consumers.get(softmax_name, ())) != 1:
+        return None
+    if node_positions[softmax_node.id] >= node_positions[topk_node.id]:
+        return None
+    logits_operand = _softmax_site_operand(softmax_node, modules_by_name=modules_by_name)
+    if logits_operand is None:
+        return None
+
+    # renormalization: the selected weights must flow through
+    # cumsum -> slice(k-1, k) -> divide (their own sum). The divide is either
+    # a node consuming (values, window) or the optimizer's folded expr
+    # operand inside a downstream node. In both shapes the raw weights may
+    # flow ONLY into the cumsum and the divide — any other consumer would
+    # keep reading UNrenormalized values, which the fused op no longer
+    # produces.
+    values_name = topk_node.outputs[0].name
+    values_consumers = consumers.get(values_name, ())
+    if len(values_consumers) > 2:
+        return None
+    cumsum_candidates = [
+        node
+        for node in values_consumers
+        if node.op.name == "Tensor.cumsum"
+        or node.op.name.startswith("Tensor.cumsum__")
+        or node.op.name == "_cumsum"
+    ]
+    if len(cumsum_candidates) != 1:
+        return None
+    cumsum_node = cumsum_candidates[0]
+    if cumsum_node.id == topk_node.id:
+        return None
+    if node_positions[cumsum_node.id] <= node_positions[topk_node.id]:
+        return None
+    if not _cumsum_site_operand(
+        cumsum_node, input_name=values_name, modules_by_name=modules_by_name
+    ):
+        return None
+    cumsum_out = cumsum_node.outputs[0].name
+    slice_consumers = consumers.get(cumsum_out, ())
+    if len(slice_consumers) != 1:
+        return None
+    slice_node = slice_consumers[0]
+    if slice_node.id == topk_node.id:
+        return None
+    if node_positions[slice_node.id] <= node_positions[cumsum_node.id]:
+        return None
+    slice_operands = _slice_site_operands(
+        slice_node, input_name=cumsum_out, modules_by_name=modules_by_name
+    )
+    if slice_operands is None:
+        return None
+    start_operand, end_operand = slice_operands
+    if not _operand_is_k_minus_one(start_operand, k_operand, producers=producers):
+        return None
+    if not _operand_names_agree(end_operand, k_operand):
+        return None
+    slice_out = slice_node.outputs[0].name
+
+    consumed = frozenset({softmax_node.id, cumsum_node.id, slice_node.id})
+    div_ops = frozenset({"core.binary./", "_div"})
+    others = [node for node in values_consumers if node.id != cumsum_node.id]
+
+    def _folded_div_rewrites() -> list[tuple[GraphNode, int]]:
+        """Downstream nodes carrying the divide as a folded expr operand."""
+        found: list[tuple[GraphNode, int]] = []
+        for other in module.nodes:
+            for index, operand in enumerate(other.inputs):
+                if (
+                    isinstance(operand, GraphExpr)
+                    and operand.op.name == "core.binary./"
+                    and len(operand.inputs) == 2
+                    and isinstance(operand.inputs[0], GraphValueRef)
+                    and isinstance(operand.inputs[1], GraphValueRef)
+                    and operand.inputs[0].name == values_name
+                    and operand.inputs[1].name == slice_out
+                ):
+                    found.append((other, index))
+        return found
+
+    # divide site, node shape: the weights' only other consumer divides them
+    # by the window; its consumers re-read the fused weights output
+    div_node = None
+    if len(others) == 1:
+        candidate = others[0]
+        if (
+            candidate.op.name in div_ops
+            and len(candidate.inputs) == 2
+            and len(candidate.outputs) == 1
+            and isinstance(candidate.inputs[0], GraphValueRef)
+            and isinstance(candidate.inputs[1], GraphValueRef)
+            and candidate.inputs[0].name == values_name
+            and candidate.inputs[1].name == slice_out
+            and not _folded_div_rewrites()
+        ):
+            div_node = candidate
+    if div_node is not None:
+        rewrites: list[tuple[GraphNode, int]] = []
+        div_out = div_node.outputs[0].name
+        for div_consumer in consumers.get(div_out, ()):
+            for index, operand in enumerate(div_consumer.inputs):
+                if isinstance(operand, GraphValueRef) and operand.name == div_out:
+                    rewrites.append((div_consumer, index))
+        return logits_operand, k_operand, rewrites, frozenset({*consumed, div_node.id})
+
+    # divide site, folded shape: the optimizer folded the divide into a
+    # downstream expression operand (cast_like(div(w, denom), x)); the whole
+    # operand becomes a reference to the fused weights output. A node-shaped
+    # divide alongside it would be left dangling, so the shapes coexisting
+    # never matches.
+    if others:
+        return None
+    rewrites = _folded_div_rewrites()
+    if len(rewrites) != 1:
+        return None
+    return logits_operand, k_operand, rewrites, consumed
+
+
+def _fused_softmax_topk_node(
+    topk_node: GraphNode,
+    *,
+    logits_operand: GraphOperand,
+    k_operand: GraphOperand,
+) -> GraphNode:
+    """Build the fused node replacing the router's ``Tensor.topk`` call.
+
+    It keeps the topk node's id, position, and BOTH outputs — the weights
+    output now carries the RENORMALIZED selected probabilities (what the
+    divided chain produced), the indices output is unchanged — so every
+    remaining consumer stays valid; the softmax/cumsum/slice/divide sites
+    become dead and are removed by dead-temp elimination.
+    """
+    return GraphNode(
+        id=topk_node.id,
+        op=GraphOp(_FUSED_SOFTMAX_TOPK_OP),
+        inputs=(logits_operand, k_operand),
+        attrs={},
+        outputs=topk_node.outputs,
+        source_module=topk_node.source_module,
+        type_expr=TypeTuple(tuple(value.type_expr for value in topk_node.outputs)),
+        dims=None,
+    )
+
+
+def _rewrite_neutral_fused_softmax_topk(
+    graph: GraphProgram, *, target: str | None
+) -> GraphProgram:
+    """Fuse router softmax -> topk -> renormalize into ``_fused_softmax_topk``.
+
+    Neutral fused-op pass: matches the typed structure of the
+    ``softmax_topk_router`` glue — fp32 softmax over the last dim, unsorted
+    largest-k topk, and the renormalizing ``cumsum -> slice(k-1, k) ->
+    divide`` tail in either its node or folded-expression shape — with every
+    site accepted both as its canonical ``Tensor.*`` call (callee body
+    verified) and as the inlined primitive chain the optimizer leaves behind.
+    The topk call is replaced with a single multi-output
+    ``_fused_softmax_topk(logits, k)`` node whose weights output is already
+    renormalized. Fires only for targets that declare the op
+    (``_NEUTRAL_FUSED_OPS_BY_TARGET``); every unmatched site keeps its
+    decomposition so any backend can lower it.
+
+    Scheduled after the backend-intrinsic phases so an opt-in
+    ``__torch_topk_normalize`` claims the shared renormalization tail first;
+    this pass only takes chains no intrinsic consumed.
+    """
+    if not _neutral_fused_op_enabled(target, _FUSED_SOFTMAX_TOPK_OP):
+        return graph
+    modules_by_name = {module.name: module for module in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        node_positions = {node.id: index for index, node in enumerate(module.nodes)}
+        producers: dict[str, GraphNode] = {}
+        consumers: dict[str, list[GraphNode]] = {}
+        for node in module.nodes:
+            for value in node.outputs:
+                producers[value.name] = node
+            for operand in node.inputs:
+                if isinstance(operand, GraphValueRef):
+                    consumers.setdefault(operand.name, []).append(node)
+        consumed_ids: set[str] = set()
+        pending_rewrites: list[tuple[str, int, GraphValue]] = []
+        new_nodes: list[GraphNode] = []
+        module_changed = False
+        for node in module.nodes:
+            if node.id in consumed_ids:
+                continue
+            fused: GraphNode | None = None
+            if (
+                node.op.name == "Tensor.topk"
+                or node.op.name.startswith("Tensor.topk__")
+                or node.op.name == "_topk"
+            ):
+                site = _softmax_topk_site_from_topk_call(
+                    node,
+                    module,
+                    producers=producers,
+                    consumers=consumers,
+                    node_positions=node_positions,
+                    modules_by_name=modules_by_name,
+                )
+                if site is not None:
+                    logits_operand, k_operand, rewrites, site_consumed = site
+                    fused = _fused_softmax_topk_node(
+                        node,
+                        logits_operand=logits_operand,
+                        k_operand=k_operand,
+                    )
+                    consumed_ids.update(site_consumed)
+                    for rewrite_node, rewrite_index in rewrites:
+                        pending_rewrites.append(
+                            (rewrite_node.id, rewrite_index, node.outputs[0])
+                        )
+            if fused is None:
+                new_nodes.append(node)
+            else:
+                module_changed = True
+                new_nodes.append(fused)
+        if consumed_ids:
+            # matched softmax sites sit BEFORE the topk call and the
+            # normalize tail sits AFTER it; both were handled by the walk —
+            # drop the consumed nodes here.
+            new_nodes = [n for n in new_nodes if n.id not in consumed_ids]
+        if pending_rewrites:
+            rewritten: list[GraphNode] = []
+            rewrites_by_id: dict[str, list[tuple[int, GraphValue]]] = {}
+            for node_id, index, value in pending_rewrites:
+                rewrites_by_id.setdefault(node_id, []).append((index, value))
+            for existing in new_nodes:
+                updates = rewrites_by_id.get(existing.id)
+                if not updates:
+                    rewritten.append(existing)
+                    continue
+                inputs = list(existing.inputs)
+                for index, value in updates:
+                    inputs[index] = GraphValueRef(value.name, value.type_expr, value.dims)
+                rewritten.append(replace(existing, inputs=tuple(inputs)))
+            new_nodes = rewritten
+        if module_changed:
+            changed = True
+            new_modules.append(replace(module, nodes=tuple(new_nodes)))
+        else:
+            new_modules.append(module)
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
 def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | None) -> GraphProgram:
@@ -16792,6 +17514,31 @@ def optimize_graph_program(
                 f"seconds={elapsed:.6f} modules={len(current.modules)} nodes={_graph_node_count(current)}",
                 file=sys.stderr,
             )
+        # The remaining neutral fused-op phases deliberately run AFTER every
+        # backend-intrinsic phase: where a backend-specific opt-in fusion
+        # claims the same sites (the ``__torch_*_swiglu_ffn`` family,
+        # ``__torch_topk_normalize``), the backend intrinsic wins and these
+        # passes only fuse what no intrinsic took.
+        candidate = (
+            _rewrite_neutral_fused_swiglu(current, target=backend_intrinsic_target)
+            if _neutral_fused_op_enabled(backend_intrinsic_target, _FUSED_SWIGLU_OP)
+            else current
+        )
+        if candidate != current:
+            candidate = _alpha_rename_shadowed_type_dims(candidate)
+            candidate = _sanitize_graph_constraints(candidate)
+            _validate_optimizer_graph(candidate, phase="neutral_fused_swiglu")
+            current = candidate
+        candidate = (
+            _rewrite_neutral_fused_softmax_topk(current, target=backend_intrinsic_target)
+            if _neutral_fused_op_enabled(backend_intrinsic_target, _FUSED_SOFTMAX_TOPK_OP)
+            else current
+        )
+        if candidate != current:
+            candidate = _alpha_rename_shadowed_type_dims(candidate)
+            candidate = _sanitize_graph_constraints(candidate)
+            _validate_optimizer_graph(candidate, phase="neutral_fused_softmax_topk")
+            current = candidate
         if config.constant_folding:
             with _graph_opt_timing(debug_timings, iteration=iteration, phase="hoist_and_post_inline", graph=current):
                 module_effects = infer_graph_module_effects(current.modules)
