@@ -1,9 +1,9 @@
 # Axon serving layer
 
-OpenAI-compatible HTTP serving over compiled Axon artifacts. Three ways to
+OpenAI-compatible HTTP serving over compiled Axon artifacts. Four ways to
 run the same artifact, one throughput story.
 
-## The three paths
+## The four paths
 
 1. **Barebone artifact** — the compiled inference-profile artifact carries its
    own greedy `generate(input_ids, max_new_tokens=...)` loop. No harness at
@@ -15,16 +15,57 @@ run the same artifact, one throughput story.
    over the paged serving artifact: one shared engine step carries every
    scheduled sequence through a paged KV pool with block tables and prefix
    cache.
+4. **Encoder engine** (`server.encoder`, `--engine encoder`) — micro-batched
+   forward passes for encoder models (no decode loop, no KV pool): concurrent
+   `/v1/classify` requests are queued and padded into shared forwards.
 
-The HTTP layer (`server.server`, `python -m server`) sits over either engine
+The HTTP layer (`server.server`, `python -m server`) sits over any engine
 and is deliberately thin — stdlib `ThreadingHTTPServer`, JSON in, text or SSE
 out. It adds no decode logic; `POST /v1/completions`,
-`POST /v1/chat/completions`, `GET /v1/models`, `GET /health`.
+`POST /v1/chat/completions`, `POST /v1/classify`, `GET /v1/models`,
+`GET /health`.
 
 ```bash
 python -m server --axon synapse/models/qwen3/generic-qwen3.axon \
     --checkpoint models/qwen3 --engine fleet --device mps --dtype bfloat16
 ```
+
+## Encoder engine (`--engine encoder`)
+
+For encoder models the interesting work is not decode but batching: an
+encoder has no KV pool and no step loop — one forward classifies every token —
+so serving throughput is decided by how concurrent requests become real
+batches. `server.encoder.EncoderSession` queues requests; a worker drains up
+to `--max-batch-size` of them (waiting at most `--max-batch-wait-ms` for the
+first arrival's company, default 8 / 20 ms), tokenizes, right-pads to the
+batch maximum, and runs ONE forward with an `attn_mask` validity vector
+(`[B, S]` floats) — the same optional input the privacy-filter graph binds.
+The HTTP semaphore is bypassed for this engine (`per_request_slots=False`):
+the queue is the backpressure, and capping arrivals below the batch size
+would defeat batching.
+
+The response contract mirrors vLLM's `/pooling` `token_classify` payload
+(`data[i].data` = per-token softmaxed class probabilities, `usage` counts
+prompt tokens), so a benchmark client can treat both servers identically.
+
+```bash
+python -m server --axon synapse/models/privacy-filter/generic-privacy-filter.axon \
+    --engine encoder --device cuda --dtype bfloat16 \
+    --max-batch-size 8 --max-batch-wait-ms 20 --max-concurrency 16
+```
+
+```bash
+curl -s http://127.0.0.1:8000/v1/classify -H 'Content-Type: application/json' \
+    -d '{"model": "generic-privacy-filter", "input": "Email me at wolfgang@example.com"}'
+```
+
+Correctness contract (verified): a padded batch is numerically equivalent to
+unpadded singles — argmax agreement 1.0, max probability deviation 2.4e-07
+(short row) / 1.8e-02 (long row, bf16 GEMM tile-order noise); 8 concurrent
+requests agree with singles at 1.0. The tokenizer must carry a
+`pad_token_id` (the engine refuses to start otherwise), and tokenizers are
+looked up in the checkpoint dir with a fallback to the sibling `hf/` layout
+dir (the opf-native binding dir carries only weights/config).
 
 ## Throughput: the online server is what makes it scale
 
