@@ -1979,7 +1979,31 @@ class Codegen2GraphModel(nn.Module):
         what the decomposition does (float32 sin/cos promote the rotated
         result to float32). ``None`` eps/cast_float fall back to the builtin
         defaults (1e-6 / True).
+
+        ``fused_norm_kernel`` selects the implementation: ``"torch"`` (the
+        default eager decomposition) or ``"triton"``
+        (:func:`synapse.axon.codegen2_torch.fused_norm_kernels.triton_fused_qk_norm_rope`,
+        two launches per site; unsupported configurations raise there, no
+        silent fallbacks).
         """
+        kernel = self.fused_norm_kernel
+        if kernel == "triton":
+            from synapse.axon.codegen2_torch.fused_norm_kernels import triton_fused_qk_norm_rope
+
+            return triton_fused_qk_norm_rope(
+                q,
+                k,
+                q_weight,
+                k_weight,
+                sin,
+                cos,
+                eps=1e-6 if eps is None else float(eps),
+                cast_float=True if cast_float is None else bool(cast_float),
+            )
+        if kernel != "torch":
+            raise ValueError(
+                f"unknown fused_norm_kernel {kernel!r} (expected 'torch' or 'triton')"
+            )
         eps_value = 1e-6 if eps is None else float(eps)
         do_cast = True if cast_float is None else bool(cast_float)
         if do_cast:
@@ -3959,6 +3983,12 @@ class _DirectTorchEmitter:
         add(lines, 8, "return (weight * normed, summed)")
         add(lines, 4, "")
         add(lines, 4, "def _fused_qk_norm_rope(self, q, k, q_weight, k_weight, sin, cos, eps=None, cast_float=None):")
+        add(lines, 8, "kernel = self.fused_norm_kernel")
+        add(lines, 8, "if kernel == 'triton':")
+        add(lines, 12, "from synapse.axon.codegen2_torch.fused_norm_kernels import triton_fused_qk_norm_rope")
+        add(lines, 12, "return triton_fused_qk_norm_rope(q, k, q_weight, k_weight, sin, cos, eps=1e-6 if eps is None else float(eps), cast_float=True if cast_float is None else bool(cast_float))")
+        add(lines, 8, "if kernel != 'torch':")
+        add(lines, 12, "raise ValueError(f\"unknown fused_norm_kernel {kernel!r} (expected 'torch' or 'triton')\")")
         add(lines, 8, "eps_value = 1e-6 if eps is None else float(eps)")
         add(lines, 8, "do_cast = True if cast_float is None else bool(cast_float)")
         add(lines, 8, "if do_cast:")
