@@ -72,6 +72,12 @@ class ModelRunner:
                 f"kv_kernel=metal requires device mps; got {config.device!r} "
                 "(the Metal decode kernel is Apple-silicon only)"
             )
+        if config.kv_kernel == "triton" and self.device.type != "cuda":
+            raise ValueError(
+                f"kv_kernel=triton requires device cuda; got {config.device!r} "
+                "(the Triton decode kernel is CUDA-only; use kv_kernel=metal "
+                "on mps)"
+            )
         self.sampler = Sampler()
         # Decode-step CUDA-graph capture: a torch-RUNTIME capability gated on
         # device support, not a backend branch (see engine/cudagraphs.py).
@@ -148,10 +154,10 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1]
                 # Same post-instantiation binding for the decode-kernel choice:
                 # the generated artifact leaves PagedAttention at the "torch"
-                # default; the server's kv_kernel config opts into the Metal
-                # decode kernel here (the runner already raised if metal was
-                # requested off-mps; per-call shape/dtype rules raise loudly
-                # inside metal_decode_paged_sdpa).
+                # default; the server's kv_kernel config opts into a fused
+                # decode kernel here (the runner already raised if the chosen
+                # kernel was requested off its device; per-call shape/dtype
+                # rules raise loudly inside the kernel wrappers).
                 module.accelerator = self.config.kv_kernel
                 bound += 1
         if bound == 0:

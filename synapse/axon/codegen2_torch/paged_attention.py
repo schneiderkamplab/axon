@@ -618,6 +618,224 @@ def metal_decode_paged_sdpa(
     return out.reshape(batch, num_heads * head_dim)
 
 
+# --------------------------------------------------------------------------
+# Triton decode kernel (opt-in accelerator, cuda only).
+#
+# The CUDA analog of the Metal kernel above: the composed path pays, per
+# layer per decode step, a KV gather through the block tables, a mask build,
+# and an SDPA call — separate launches over data the GPU already holds, plus
+# a gather sized by the whole block-table width even when rows are short.
+# This kernel does the whole decode attention step in ONE launch that reads
+# the pool directly: a flash-style online softmax with one program per
+# (sequence, query head), looping over exactly the blocks the row's live
+# ``context_len`` covers. Padded table entries are therefore never read and
+# a bucketed ``context_lens_max`` is ignored outright — the over-declaration
+# tolerance holds structurally, not by masking.
+#
+# The kernel is JIT-compiled per geometry (constexpr block size, head dim,
+# GQA group) at first call; warm it eagerly before CUDA-graph capture (the
+# engine's capture warmup already runs the step live). No autotuning: the
+# launch config is fixed so captured launches stay replay-safe. Split-KV
+# (more programs per row for small batches) is a possible refinement, not
+# needed for parity with the Metal kernel's structure.
+# --------------------------------------------------------------------------
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+    _TRITON_IMPORT_ERROR = ""
+except ImportError as _triton_import_error:  # pragma: no cover
+    _HAS_TRITON = False
+    _TRITON_IMPORT_ERROR = str(_triton_import_error)
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _triton_paged_decode_kernel(
+        q_ptr, k_ptr, v_ptr, tables_ptr, lens_ptr, out_ptr, scale,
+        stride_qb, stride_qh,
+        stride_kb, stride_ks, stride_kh,
+        stride_vb, stride_vs, stride_vh,
+        stride_ob, stride_oh,
+        stride_tb,
+        GROUP: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        seq = tl.program_id(0)
+        head = tl.program_id(1)
+        kv_head = head // GROUP
+
+        offs_d = tl.arange(0, BLOCK_D)
+        q = tl.load(
+            q_ptr + seq * stride_qb + head * stride_qh + offs_d
+        ).to(tl.float32)
+
+        lens = tl.load(lens_ptr + seq)
+        # Live per-row bound: only blocks the row actually owns are visited,
+        # so -1-padded table entries are never touched and no baked upper
+        # bound is consulted (decode_paged_sdpa's tolerance contract, held
+        # structurally).
+        n_blocks = tl.cdiv(lens, BLOCK_SIZE)
+
+        m_i = tl.full([1], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([1], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for b in range(0, n_blocks):
+            blk = tl.load(tables_ptr + seq * stride_tb + b)
+            # A pool block may be far wider than BLOCK_N (the fleet uses 256);
+            # walk it in BLOCK_N-slot chunks and skip chunks that lie entirely
+            # beyond the row's live length — the kernel reads ~len slots, not
+            # block-granularity.
+            for n in range(0, BLOCK_SIZE, BLOCK_N):
+                if b * BLOCK_SIZE + n < lens:
+                    offs_s = n + tl.arange(0, BLOCK_N)
+                    offs_p = b * BLOCK_SIZE + offs_s
+                    k_ptrs = (
+                        k_ptr + blk * stride_kb + offs_s[:, None] * stride_ks
+                        + kv_head * stride_kh + offs_d[None, :]
+                    )
+                    k = tl.load(k_ptrs).to(tl.float32)  # [BLOCK_N, BLOCK_D]
+                    scores = tl.sum(q[None, :] * k, axis=1) * scale  # [BLOCK_N]
+                    scores = tl.where(offs_p < lens, scores, float("-inf"))
+                    m_new = tl.maximum(m_i, tl.max(scores, axis=0))
+                    alpha = tl.exp(m_i - m_new)
+                    p = tl.exp(scores - m_new)
+                    l_i = l_i * alpha + tl.sum(p, axis=0)
+                    v_ptrs = (
+                        v_ptr + blk * stride_vb + offs_s[:, None] * stride_vs
+                        + kv_head * stride_vh + offs_d[None, :]
+                    )
+                    v = tl.load(v_ptrs).to(tl.float32)
+                    acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+                    m_i = m_new
+        acc = acc / l_i
+        tl.store(
+            out_ptr + seq * stride_ob + head * stride_oh + offs_d,
+            acc.to(out_ptr.dtype.element_ty),
+        )
+
+
+def triton_decode_paged_sdpa(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    scale: float | None = None,
+    context_lens: torch.Tensor | None = None,
+    block_tables: torch.Tensor | None = None,
+    context_lens_max: int | None = None,
+) -> torch.Tensor:
+    """Decode attention over the pool as ONE fused Triton kernel launch.
+
+    Same contract as :func:`decode_paged_sdpa` (``q`` ``[B, num_heads,
+    head_dim]``, merged ``[B, num_heads * head_dim]`` result, block-addressed
+    pool) but executed by the opt-in Triton kernel instead of the composed
+    gather+mask+SDPA chain. Loud raises, no fallbacks: non-cuda devices,
+    unsupported dtypes, non-power-of-two geometries, and import failures all
+    raise.
+
+    Supported pool dtypes: float16 and float32 (bfloat16 pools should use
+    ``kv_kernel=torch``; sm80+ bf16 support is a possible follow-up).
+    ``head_dim`` must be a power of two in ``[16, 256]`` (a ``tl.arange``
+    extent); ``kvcache_block_size`` must be a multiple of 16 (the kernel
+    walks blocks in 16/32-slot chunks). ``context_lens_max`` is accepted for
+    contract parity and validated against the table width like the Metal
+    kernel, but the kernel itself never consults it — its per-row loop bound
+    is the live ``context_len``.
+    """
+    if not _HAS_TRITON:
+        raise RuntimeError(
+            "kv_kernel=triton needs the triton package (bundled with CUDA "
+            f"torch builds); import failed: {_TRITON_IMPORT_ERROR}"
+        )
+    if q.device.type != "cuda":
+        raise ValueError(
+            "triton_decode_paged_sdpa requires cuda tensors; got q on "
+            f"{q.device.type} (kv_kernel=triton is cuda-only; use "
+            "kv_kernel=metal on mps)"
+        )
+    dtype = k_cache.dtype
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError(
+            "triton_decode_paged_sdpa supports float16/float32 pools; got "
+            f"{dtype} (use kv_kernel=torch for other cache dtypes)"
+        )
+    if q.dtype != dtype:
+        raise ValueError(
+            f"triton_decode_paged_sdpa expects q in the pool dtype {dtype}; "
+            f"got {q.dtype}"
+        )
+    if head_dim & (head_dim - 1) or not 16 <= head_dim <= 256:
+        raise ValueError(
+            "triton_decode_paged_sdpa requires a power-of-two head_dim in "
+            f"[16, 256]; got {head_dim} (use kv_kernel=torch)"
+        )
+    block_size = k_cache.shape[1]
+    if block_size % 16:
+        raise ValueError(
+            "triton_decode_paged_sdpa requires a kvcache_block_size that is "
+            f"a multiple of 16; got {block_size} (use kv_kernel=torch)"
+        )
+    if num_heads % num_kv_heads != 0:
+        raise ValueError(
+            f"num_heads ({num_heads}) must be divisible by num_kv_heads "
+            f"({num_kv_heads})"
+        )
+    if block_tables is None or context_lens is None:
+        raise ValueError(
+            "triton_decode_paged_sdpa requires block_tables and "
+            "context_lens: the pool is block-addressed, so history must be "
+            "gathered through the same tables the store used"
+        )
+    if block_tables.dtype != torch.int64 or context_lens.dtype != torch.int64:
+        raise ValueError(
+            "triton_decode_paged_sdpa expects int64 block_tables/context_lens "
+            f"(the engine's metadata contract); got {block_tables.dtype}/"
+            f"{context_lens.dtype}"
+        )
+    for name, tensor in (
+        ("q", q), ("k_cache", k_cache), ("v_cache", v_cache),
+        ("block_tables", block_tables), ("context_lens", context_lens),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(f"triton_decode_paged_sdpa requires contiguous {name}")
+    batch = q.shape[0]
+    max_blocks = block_tables.shape[1]
+    if context_lens_max is not None:
+        needed = -(-int(context_lens_max) // block_size)
+        if max_blocks < needed:
+            raise ValueError(
+                f"block_tables width {max_blocks} cannot cover context_lens_max "
+                f"{int(context_lens_max)} at block_size {block_size}"
+            )
+    out = torch.empty((batch, num_heads, head_dim), dtype=dtype, device=q.device)
+    grid = (batch, num_heads)
+    _triton_paged_decode_kernel[grid](
+        q, k_cache, v_cache, block_tables, context_lens, out,
+        float(scale if scale is not None else 1.0 / (head_dim**0.5)),
+        q.stride(0), q.stride(1),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        out.stride(0), out.stride(1),
+        block_tables.stride(0),
+        GROUP=num_heads // num_kv_heads,
+        BLOCK_SIZE=block_size,
+        BLOCK_N=32 if block_size % 32 == 0 else 16,
+        BLOCK_D=head_dim,
+        num_warps=4 if head_dim >= 128 else 2,
+        num_stages=2,
+    )
+    return out.reshape(batch, num_heads * head_dim)
+
+
 def paged_attention(
     q: torch.Tensor,
     key: torch.Tensor,
@@ -680,12 +898,14 @@ def paged_attention(
         )
     if accelerator == "metal":
         decode = metal_decode_paged_sdpa
+    elif accelerator == "triton":
+        decode = triton_decode_paged_sdpa
     elif accelerator == "torch":
         decode = decode_paged_sdpa
     else:
         raise ValueError(
             f"unknown paged-attention accelerator {accelerator!r} "
-            "(expected 'torch' or 'metal')"
+            "(expected 'torch', 'metal', or 'triton')"
         )
     return decode(
         q,
@@ -731,10 +951,10 @@ class PagedAttention(torch.nn.Module):
             raise ValueError(
                 f"num_heads ({num_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
             )
-        if accelerator not in ("torch", "metal"):
+        if accelerator not in ("torch", "metal", "triton"):
             raise ValueError(
                 f"unknown PagedAttention accelerator {accelerator!r} "
-                "(expected 'torch' or 'metal')"
+                "(expected 'torch', 'metal', or 'triton')"
             )
         self.num_heads = int(num_heads)
         self.num_kv_heads = int(num_kv_heads)
@@ -744,10 +964,11 @@ class PagedAttention(torch.nn.Module):
         # builtin (causal_mask_for_input vs bidirectional_mask_for_input);
         # never inferred at runtime.
         self.causal = bool(causal)
-        # Decode kernel choice: "torch" (composed gather+mask+SDPA) or
-        # "metal" (fused Metal kernel, mps-only). The generated artifact
-        # leaves this at the default; the engine binds it post-instantiation
-        # from the server's kv_kernel config, like the pool views below.
+        # Decode kernel choice: "torch" (composed gather+mask+SDPA),
+        # "metal" (fused Metal kernel, mps-only), or "triton" (fused Triton
+        # kernel, cuda-only). The generated artifact leaves this at the
+        # default; the engine binds it post-instantiation from the server's
+        # kv_kernel config, like the pool views below.
         self.accelerator = accelerator
         # Engine-owned pool views; None until the runner binds them.
         self.k_cache: torch.Tensor | None = None

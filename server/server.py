@@ -536,7 +536,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-num-seqs", type=int, default=None, help="fleet: maximum concurrent sequences in the engine (default 512)")
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
     parser.add_argument("--pool-memory-fraction", type=float, default=None, help="fleet: fraction of the device's recommended memory for weights + KV pool (default 0.6)")
-    parser.add_argument("--kv-kernel", choices=["torch", "metal"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size)")
+    parser.add_argument("--kv-kernel", choices=["torch", "metal", "triton"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size; triton = fused Triton kernel, cuda + fp16/f32 pools + power-of-two head_dim)")
     parser.add_argument("--enforce-eager", action="store_true", help="fleet: disable decode-step CUDA-graph capture (eager decode path)")
     parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
     parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")

@@ -57,8 +57,11 @@ class Config:
     # runs the composed gather+mask+SDPA path; "metal" runs the fused Metal
     # decode kernel (synapse/axon/codegen2_torch/paged_attention.py,
     # torch.mps.compile_shader) — mps device, bfloat16/float32 pools, and a
-    # power-of-two kvcache_block_size only, all raised loudly. Prefill keeps
-    # the composed varlen path either way.
+    # power-of-two kvcache_block_size only; "triton" runs the fused Triton
+    # decode kernel — cuda device, float16/float32 pools, a power-of-two
+    # head_dim, and a kvcache_block_size that is a multiple of 16. All
+    # constraints raised loudly; prefill keeps the composed varlen path
+    # either way.
     kv_kernel: str = "torch"
     # Prefill masking mode of the served artifact (fleet addition, not in
     # upstream nano-vllm): True for causal decoders, False for PrefixLM
@@ -68,8 +71,9 @@ class Config:
 
     def __post_init__(self):
         assert self.kvcache_block_size % 256 == 0
-        assert self.kv_kernel in ("torch", "metal"), (
-            f"kv_kernel must be 'torch' or 'metal', got {self.kv_kernel!r}"
+        assert self.kv_kernel in ("torch", "metal", "triton"), (
+            f"kv_kernel must be 'torch', 'metal', or 'triton', "
+            f"got {self.kv_kernel!r}"
         )
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = ModelConfigView(self.model_config)

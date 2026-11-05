@@ -119,12 +119,19 @@ measured 137 tok/s in the session that produced the table above and 99–102 in
 the kernel session below). Only back-to-back, same-session comparisons are
 evidence; the rows still hold as a same-session snapshot of the three paths.
 
-## Metal KV-cache decode kernel (`--kv-kernel metal`)
+## Fused KV-cache decode kernels (`--kv-kernel metal` / `--kv-kernel triton`)
 
 Opt-in fleet flag that replaces the composed decode-attention chain (block-table
 gather → context mask → SDPA, ~6 GPU launches per layer per step over data the
-GPU already holds) with ONE fused Metal kernel per layer per step: a
-flash-style online softmax over the block-addressed pool, one simdgroup (32
+GPU already holds) with ONE fused kernel per layer per step. The mechanism is
+backend-generic — an `accelerator` tag on the paged-attention op, validated at
+config parse, at runner construction (device check), and per call — while each
+backend ships its own kernel behind the same flag. Decode only either way:
+prefill keeps the composed varlen path.
+
+### Metal (`mps`)
+
+A flash-style online softmax over the block-addressed pool, one simdgroup (32
 lanes) per (sequence, query head), each lane owning `head_dim/32` output dims.
 The library is compiled lazily per (dtype, head geometry, block size) via
 `torch.mps.compile_shader` (torch ≥ 2.11, Apple silicon) and dispatches on
@@ -224,6 +231,27 @@ Backend note: these numbers are torch-MPS. On MLX the shim reaches
 the deferred `__mlx_paged_attention` kernel lands, at which point batching
 and the backend win compound.
 
+### Triton (`cuda`)
+
+The CUDA analog: same flash-style online softmax, one program per (sequence,
+query head), fp32 accumulators, looping over exactly the blocks each row's
+live `context_len` covers — so `-1`-padded table entries are never read and a
+bucketed `context_lens_max` (baked by CUDA-graph capture) is never consulted.
+The over-declaration tolerance documented on `decode_paged_sdpa` holds
+structurally rather than by masking. JIT-compiled per geometry at first call;
+warm it eagerly before CUDA-graph capture (the engine's capture warmup
+already runs the step live). No autotuning, so captured launches stay
+replay-safe. Requires a cuda device, a float16/float32 pool, a power-of-two
+`head_dim`, and a `kvcache_block_size` that is a multiple of 16; unsupported configurations
+raise loudly, nothing falls back silently (bfloat16 pools on sm80+ are a
+possible follow-up; use `kv_kernel=torch` for them today).
+
+```bash
+python -m server --axon synapse/models/qwen3/generic-qwen3.axon \
+    --checkpoint models/qwen3 --engine fleet --device cuda --dtype float16 \
+    --port 8901 --max-concurrency 32 --kv-kernel triton
+```
+
 ## CUDA-graph decode capture (default on CUDA, `--enforce-eager` to disable)
 
 On CUDA the eager decode step is dispatch-bound, not math-bound: profiling
@@ -278,8 +306,8 @@ count, see below.)
   (~4–10 µs device-side each): the GPU floor is 10.35 ms at batch 1 and
   ~25 ms at batch 16. Capture cured the CPU dispatch disease; the remaining
   one is kernel count, which is the fused decode-attention kernel's job
-  (the CUDA analog of `--kv-kernel metal` — the `metal_decode_paged_sdpa`
-  precedent maps onto a `__triton_*`-family intrinsic for CUDA). That, not
+  (`--kv-kernel triton`, the CUDA analog of `--kv-kernel metal` — the same
+  op-level `accelerator` dispatch, now a third branch). That, not
   more capture machinery, is the next step-loop lever.
 - Greedy streams can diverge from eager past near-ties: bucket padding
   widens the masked softmax (ctx 12 runs SDPA over 256 columns), a

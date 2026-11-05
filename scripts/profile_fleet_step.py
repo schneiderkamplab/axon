@@ -30,6 +30,8 @@ def main() -> None:
     parser.add_argument("--tokens", type=int, default=16, help="decode steps to profile")
     parser.add_argument("--dtype", default="float16")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--kv-kernel", default=None, choices=["torch", "metal", "triton"],
+                        help="decode-attention kernel over the paged pool (default torch)")
     args = parser.parse_args()
 
     import torch
@@ -41,6 +43,7 @@ def main() -> None:
         checkpoint_dir=args.checkpoint,
         dtype=args.dtype,
         device=args.device,
+        kv_kernel=args.kv_kernel,
     )
     params = GenerateParams(max_new_tokens=args.tokens, temperature=0.0)
 
