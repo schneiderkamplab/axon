@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Serving A/B probe for the neutral fused-op tier (stage-1 _fused_add_rmsnorm).
+"""Serving A/B probe for the neutral fused-op tier (stages 1+2).
 
 Three configurations of the SAME fleet serving path (real checkpoint, fp16):
 
 - ``baseline``: the fused-op registry emptied — plain add -> NN.rmsnorm
-  decomposition everywhere (what shipped before the fused-op tier),
-- ``eager``: fusion active, eager decomposition lowering (commit-2 parity
+  and norm -> rope decompositions everywhere (what shipped before the
+  fused-op tier),
+- ``eager``: fusion active (both ``_fused_add_rmsnorm`` and
+  ``_fused_qk_norm_rope``), eager decomposition lowering (commit-2 parity
   point; same kernels, different graph shape),
-- ``triton``: fusion active + the opt-in Triton fused-norm kernel.
+- ``triton``: fusion active + the opt-in Triton fused-norm kernels.
 
 Each run greedy-generates a fixed prompt set (parity hash), measures
 aggregate decode throughput at batch 1 and batch 4, and profiles CUDA
@@ -18,7 +20,7 @@ directory (repo policy: run artifacts below ``log/<run-id>``).
 
 Usage:
     CUDA_VISIBLE_DEVICES=2 OMP_NUM_THREADS=8 python scripts/probe_fused_ops.py \
-        --compare [--log-dir log/fused_ops_stage1] [--tokens 24]
+        --compare [--log-dir log/fused_ops_stage2] [--tokens 24]
 """
 
 from __future__ import annotations
@@ -163,7 +165,7 @@ def _write_summary(log_dir: Path, results: list[dict]) -> None:
     base_b1, base_launches = b1["baseline"], launches["baseline"]
 
     lines = [
-        "# Stage-1 fused ops: serving A/B (qwen3-0.6B fp16, fleet engine)",
+        "# Neutral fused ops (stages 1+2): serving A/B (qwen3-0.6B fp16, fleet engine)",
         "",
         f"Greedy parity across configurations: {'IDENTICAL' if parity_ok else 'DIFFERS'} "
         f"(sha {hashes['baseline']}/{hashes['eager']}/{hashes['triton']})",
