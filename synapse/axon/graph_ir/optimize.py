@@ -322,6 +322,7 @@ def _backend_intrinsic_enabled(enabled: frozenset[str], name: str) -> bool:
 # lower every op it is given. Entries are populated together with the codegen
 # support, never ahead of it.
 _FUSED_ADD_RMSNORM_OP = "_fused_add_rmsnorm"
+_FUSED_QK_NORM_ROPE_OP = "_fused_qk_norm_rope"
 
 _NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {
     "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP}),
@@ -6173,6 +6174,208 @@ def _rewrite_neutral_fused_add_rmsnorm(graph: GraphProgram, *, target: str | Non
             else:
                 module_changed = True
                 new_nodes.append(fused)
+        if module_changed:
+            changed = True
+            new_modules.append(replace(module, nodes=tuple(new_nodes)))
+        else:
+            new_modules.append(module)
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+_ROPE_PAIR_BASE_FACTORS_OP = "Positions.rope_pair_base_factors"
+
+
+def _fused_qk_norm_rope_node(
+    rope_node: GraphNode,
+    *,
+    q_operand: GraphOperand,
+    k_operand: GraphOperand,
+    q_weight_operand: GraphOperand,
+    k_weight_operand: GraphOperand,
+    eps: GraphOperand,
+    cast_float: GraphOperand,
+) -> GraphNode:
+    """Build the fused node replacing ``rope_node``.
+
+    It keeps the rope node's id and position and carries BOTH original
+    outputs (rotated q first, rotated k second), so every existing consumer
+    stays valid without reference rewiring. The norm sites move to the fused
+    op: its q/k inputs are the PRE-norm operands (the fused op computes the
+    per-head rmsnorms itself), and both weight paths plus the shared
+    ``(eps, cast_float)`` scalars ride along as extra inputs.
+    """
+    q_out, k_out = rope_node.outputs
+    return GraphNode(
+        id=rope_node.id,
+        op=GraphOp(_FUSED_QK_NORM_ROPE_OP),
+        inputs=(
+            q_operand,
+            k_operand,
+            q_weight_operand,
+            k_weight_operand,
+            rope_node.inputs[2],
+            rope_node.inputs[3],
+            eps,
+            cast_float,
+        ),
+        attrs={},
+        outputs=(q_out, k_out),
+        source_module=rope_node.source_module,
+        type_expr=TypeTuple(tuple(value.type_expr for value in rope_node.outputs)),
+        dims=None,
+    )
+
+
+def _fused_qk_norm_rope_from_rope_call(
+    rope_node: GraphNode,
+    norm_q_node: GraphNode,
+    norm_k_node: GraphNode,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+) -> GraphNode | None:
+    """Fused node for ``rmsnorm(q), rmsnorm(k) -> rope_pair_base_factors``.
+
+    Both norms must be canonical ``NN.rmsnorm`` calls — callee body verified
+    (``NN.rmsnorm`` = ``NN.rmsnorm_noscale`` call + ``Params.param_scale``,
+    the noscale body a single ``_rmsnorm`` node), parameter-path weight,
+    carriable ``(eps, cast_float)`` scalars — and both outputs must feed
+    ONLY the rope call. Anything else is left for the per-backend
+    decomposition.
+    """
+    if len(rope_node.inputs) != 4 or len(rope_node.outputs) != 2:
+        return None
+    for operand in rope_node.inputs:
+        if not isinstance(operand, GraphValueRef):
+            return None
+    if rope_node.inputs[0].name != norm_q_node.outputs[0].name:
+        return None
+    if rope_node.inputs[1].name != norm_k_node.outputs[0].name:
+        return None
+    scalars_by_norm = []
+    for norm_node in (norm_q_node, norm_k_node):
+        if len(norm_node.inputs) != 2 or len(norm_node.outputs) != 1:
+            return None
+        if not isinstance(norm_node.inputs[1], GraphPath):
+            return None
+        rms_module = modules_by_name.get(norm_node.op.name)
+        if rms_module is None or len(rms_module.nodes) != 2 or len(rms_module.inputs) != 2:
+            return None
+        noscale_call, param_scale_node = rms_module.nodes
+        if param_scale_node.op.name != "Params.param_scale" or len(param_scale_node.inputs) != 2:
+            return None
+        if not (
+            noscale_call.op.name == "NN.rmsnorm_noscale"
+            or noscale_call.op.name.startswith("NN.rmsnorm_noscale__")
+        ) or len(noscale_call.inputs) != 1 or len(noscale_call.outputs) != 1:
+            return None
+        if not isinstance(noscale_call.inputs[0], GraphValueRef):
+            return None
+        if noscale_call.inputs[0].name != rms_module.inputs[0].name:
+            return None
+        if not isinstance(param_scale_node.inputs[0], GraphValueRef):
+            return None
+        if param_scale_node.inputs[0].name != noscale_call.outputs[0].name:
+            return None
+        if not isinstance(param_scale_node.inputs[1], GraphValueRef):
+            return None
+        if param_scale_node.inputs[1].name != rms_module.inputs[1].name:
+            return None
+        scalars = _rmsnorm_callee_scalar_operands(modules_by_name.get(noscale_call.op.name))
+        if scalars is None:
+            return None
+        scalars_by_norm.append(scalars)
+    (eps_q, cast_q), (eps_k, cast_k) = scalars_by_norm
+    if eps_q != eps_k or cast_q != cast_k:
+        return None
+    return _fused_qk_norm_rope_node(
+        rope_node,
+        q_operand=norm_q_node.inputs[0],
+        k_operand=norm_k_node.inputs[0],
+        q_weight_operand=norm_q_node.inputs[1],
+        k_weight_operand=norm_k_node.inputs[1],
+        eps=eps_q,
+        cast_float=cast_q,
+    )
+
+
+def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | None) -> GraphProgram:
+    """Fuse per-head q/k rmsnorm + rope-pair into ``_fused_qk_norm_rope``.
+
+    Neutral fused-op pass: matches the typed structure of a
+    ``Positions.rope_pair_base_factors`` call whose q and k inputs are each
+    produced by exactly one canonical ``NN.rmsnorm`` (the per-head q/k-norm
+    sites), and replaces the rope call with a single multi-output
+    ``_fused_qk_norm_rope`` node. The two norm nodes become dead and are
+    removed by the ordinary dead-temp elimination on the following optimizer
+    iteration. Fires only for targets that declare the op
+    (``_NEUTRAL_FUSED_OPS_BY_TARGET``); every unmatched site keeps its
+    decomposition so any backend can lower it. Rope variants other than the
+    base non-interleaved pair (yarn, proportional, split-interleaved,
+    prefix) do not match and stay decomposed.
+    """
+    if not _neutral_fused_op_enabled(target, _FUSED_QK_NORM_ROPE_OP):
+        return graph
+    modules_by_name = {module.name: module for module in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        node_positions = {node.id: index for index, node in enumerate(module.nodes)}
+        producers: dict[str, GraphNode] = {}
+        consumers: dict[str, list[GraphNode]] = {}
+        for node in module.nodes:
+            for value in node.outputs:
+                producers[value.name] = node
+            for operand in node.inputs:
+                if isinstance(operand, GraphValueRef):
+                    consumers.setdefault(operand.name, []).append(node)
+        consumed_ids: set[str] = set()
+        new_nodes: list[GraphNode] = []
+        module_changed = False
+        for node in module.nodes:
+            if node.id in consumed_ids:
+                continue
+            fused: GraphNode | None = None
+            if node.op.name == _ROPE_PAIR_BASE_FACTORS_OP or node.op.name.startswith(
+                _ROPE_PAIR_BASE_FACTORS_OP + "__"
+            ):
+                norm_nodes: list[GraphNode | None] = []
+                for operand in node.inputs[:2]:
+                    norm_node: GraphNode | None = None
+                    if isinstance(operand, GraphValueRef):
+                        # the norm must be the sole producer of the value...
+                        producer = producers.get(operand.name)
+                        if (
+                            producer is not None
+                            and producer.id != node.id
+                            and producer.id not in consumed_ids
+                            and node_positions[producer.id] < node_positions[node.id]
+                            and (
+                                producer.op.name == "NN.rmsnorm"
+                                or producer.op.name.startswith("NN.rmsnorm__")
+                            )
+                            # ...and the rope call its sole consumer
+                            and len(consumers.get(operand.name, ())) == 1
+                        ):
+                            norm_node = producer
+                    norm_nodes.append(norm_node)
+                if norm_nodes[0] is not None and norm_nodes[1] is not None:
+                    fused = _fused_qk_norm_rope_from_rope_call(
+                        node,
+                        norm_nodes[0],
+                        norm_nodes[1],
+                        modules_by_name=modules_by_name,
+                    )
+                    if fused is not None:
+                        consumed_ids.update({norm_nodes[0].id, norm_nodes[1].id})
+            if fused is None:
+                new_nodes.append(node)
+            else:
+                module_changed = True
+                new_nodes.append(fused)
+        if consumed_ids:
+            # matched norms may sit BEFORE the rope call in module order; they
+            # were already appended by the walk — drop them here.
+            new_nodes = [n for n in new_nodes if n.id not in consumed_ids]
         if module_changed:
             changed = True
             new_modules.append(replace(module, nodes=tuple(new_nodes)))
@@ -16020,6 +16223,16 @@ def optimize_graph_program(
             candidate = _alpha_rename_shadowed_type_dims(candidate)
             candidate = _sanitize_graph_constraints(candidate)
             _validate_optimizer_graph(candidate, phase="neutral_fused_add_rmsnorm")
+            current = candidate
+        candidate = (
+            _rewrite_neutral_fused_qk_norm_rope(current, target=backend_intrinsic_target)
+            if _neutral_fused_op_enabled(backend_intrinsic_target, _FUSED_QK_NORM_ROPE_OP)
+            else current
+        )
+        if candidate != current:
+            candidate = _alpha_rename_shadowed_type_dims(candidate)
+            candidate = _sanitize_graph_constraints(candidate)
+            _validate_optimizer_graph(candidate, phase="neutral_fused_qk_norm_rope")
             current = candidate
         backend_start = time.perf_counter() if debug_timings else 0.0
         if backend_intrinsic_target == "codegen2-torch":
