@@ -415,6 +415,66 @@ def test_survives_the_full_optimizer() -> None:
     assert fused_output_names <= consumed
 
 
+def test_emitted_decomposition_matches_reference() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import emit_model_code_from_graph_ir
+
+    program = _synthetic_program()
+    optimized = optimize_graph_program(
+        program,
+        config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:*"),
+    )
+    assert len(_fused_nodes(optimized)) == 1
+    namespace: dict[str, object] = {}
+    exec(emit_model_code_from_graph_ir(optimized), namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    weight = torch.arange(8, dtype=torch.float32).reshape(8) / 4.0 + 0.5
+    model = model_cls.from_state_dict({"w": weight})
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(7))
+    a = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(11))
+
+    actual = model.forward(x=x, a=a)
+    summed = x + a
+    normed = weight * (
+        summed * torch.rsqrt(torch.mean(summed * summed, dim=-1, keepdim=True) + 1e-6)
+    )
+    expected = normed + summed
+    assert torch.equal(actual, expected)
+
+
+def test_interpreter_fused_matches_reference_chain() -> None:
+    """The interpreter executes the fused graph with chain-equal results.
+
+    The unfused twin cannot run here: the base interpreter has no
+    ``Params.param_scale`` branch (a pre-existing gap), so no graph with
+    ``NN.rmsnorm`` calls executes on it. The emitted-model test already pins
+    the decomposition to this same reference bitwise, which covers the
+    unfused side transitively.
+    """
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import Codegen2GraphModel
+
+    fused = optimize_graph_program(
+        _synthetic_program(),
+        config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:*"),
+    )
+    assert len(_fused_nodes(fused)) == 1
+
+    weight = torch.randn(8, generator=torch.Generator().manual_seed(3))
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(7))
+    a = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(11))
+    model = Codegen2GraphModel(graph=fused, state_dict={"w": weight})
+    actual = model.forward(x=x, a=a)
+
+    summed = x + a
+    summed_float = summed.float()
+    normed = (
+        summed_float * torch.rsqrt(torch.mean(summed_float * summed_float, dim=-1, keepdim=True) + 1e-6)
+    ).to(dtype=summed.dtype)
+    expected = (weight * normed) + summed
+    assert torch.equal(actual, expected)
+
+
 @pytest.fixture(scope="module")
 def qwen3_fused_program():
     from server.loading import _compile_graph_program

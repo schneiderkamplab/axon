@@ -321,9 +321,11 @@ def _backend_intrinsic_enabled(enabled: frozenset[str], name: str) -> bool:
 # has not declared an op must never receive it, because every backend has to
 # lower every op it is given. Entries are populated together with the codegen
 # support, never ahead of it.
-_NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {}
-
 _FUSED_ADD_RMSNORM_OP = "_fused_add_rmsnorm"
+
+_NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {
+    "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP}),
+}
 
 
 def _neutral_fused_op_enabled(target: str | None, op: str) -> bool:

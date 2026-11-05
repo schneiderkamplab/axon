@@ -1911,6 +1911,31 @@ class Codegen2GraphModel(nn.Module):
         rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         return (x * cos) + (rotated * sin)
 
+    @classmethod
+    def _fused_add_rmsnorm(cls, x: Any, residual: Any, weight: Any, eps: Any = None, cast_float: Any = None) -> Any:
+        """``(normed, summed)`` for residual-add + scaled rmsnorm, eager semantics.
+
+        Mirrors the decomposed chain exactly: the add rounds in the input
+        dtype first, the rmsnorm statistics run in float32 when
+        ``cast_float`` is set, the normalized value is cast back before the
+        weight multiply. ``None`` eps/cast_float fall back to the builtin
+        defaults (1e-6 / True).
+        """
+        summed = x + residual
+        eps_value = 1e-6 if eps is None else float(eps)
+        do_cast = True if cast_float is None else bool(cast_float)
+        if do_cast:
+            summed_float = summed.float()
+            normed = summed_float * torch.rsqrt(
+                torch.mean(summed_float * summed_float, dim=-1, keepdim=True) + eps_value
+            )
+            normed = normed.to(dtype=summed.dtype)
+        else:
+            normed = summed * torch.rsqrt(
+                torch.mean(summed * summed, dim=-1, keepdim=True) + eps_value
+            )
+        return (weight * normed, summed)
+
     _sdpa_mask_cache: dict = {}
 
     @classmethod
@@ -2494,6 +2519,17 @@ class Codegen2GraphModel(nn.Module):
                 y = x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps)
                 y = weight * y
             out(y)
+            return True
+
+        if primitive == "fused_add_rmsnorm":
+            if len(args) != 5:
+                raise ValueError("_fused_add_rmsnorm expects x, residual, weight path, eps, and cast_float")
+            # graph path tokens carry a "@" (relative) / "@@" (absolute) param
+            # marker; state-dict keys never do.
+            weight = self._required_param(args[2].lstrip("@"), field="rmsnorm.weight")
+            eps = args[3] if len(args) > 3 and not self._is_null(args[3]) else None
+            cast_float = args[4] if len(args) > 4 and not self._is_null(args[4]) else None
+            out(self._fused_add_rmsnorm(args[0], args[1], weight, eps=eps, cast_float=cast_float))
             return True
 
         if primitive == "conv1d":
@@ -3823,6 +3859,19 @@ class _DirectTorchEmitter:
         add(lines, 8, "half = x.shape[-1] // 2")
         add(lines, 8, "rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)")
         add(lines, 8, "return (x * cos) + (rotated * sin)")
+        add(lines, 4, "")
+        add(lines, 4, "@classmethod")
+        add(lines, 4, "def _fused_add_rmsnorm(cls, x, residual, weight, eps=None, cast_float=None):")
+        add(lines, 8, "summed = x + residual")
+        add(lines, 8, "eps_value = 1e-6 if eps is None else float(eps)")
+        add(lines, 8, "do_cast = True if cast_float is None else bool(cast_float)")
+        add(lines, 8, "if do_cast:")
+        add(lines, 12, "summed_float = summed.float()")
+        add(lines, 12, "normed = summed_float * torch.rsqrt(torch.mean(summed_float * summed_float, dim=-1, keepdim=True) + eps_value)")
+        add(lines, 12, "normed = normed.to(dtype=summed.dtype)")
+        add(lines, 8, "else:")
+        add(lines, 12, "normed = summed * torch.rsqrt(torch.mean(summed * summed, dim=-1, keepdim=True) + eps_value)")
+        add(lines, 8, "return (weight * normed, summed)")
         add(lines, 4, "")
         add(lines, 4, "_sdpa_mask_cache = {}")
         add(lines, 4, "@classmethod")
@@ -6334,6 +6383,12 @@ class _DirectTorchEmitter:
             if cast_float == "False":
                 return y
             return f"({y_float} if {cast_float} else {y})"
+        if primitive == "fused_add_rmsnorm":
+            if len(args) != 5:
+                raise ValueError("_fused_add_rmsnorm expects x, residual, weight path, eps, and cast_float")
+            eps = float_arg(3, "1e-6")
+            cast_float = bool_arg(4, "True")
+            return f"self._fused_add_rmsnorm({args[0]}, {args[1]}, self._param({args[2]}), {eps}, {cast_float})"
         if primitive == "conv1d":
             return f"self._conv1d({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]}, {args[5]}, {args[6]}, {args[7]})"
         if primitive == "tensor_like":
