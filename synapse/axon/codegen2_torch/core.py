@@ -1911,8 +1911,9 @@ class Codegen2GraphModel(nn.Module):
         rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         return (x * cos) + (rotated * sin)
 
-    @classmethod
-    def _fused_add_rmsnorm(cls, x: Any, residual: Any, weight: Any, eps: Any = None, cast_float: Any = None) -> Any:
+    fused_norm_kernel: str = "torch"
+
+    def _fused_add_rmsnorm(self, x: Any, residual: Any, weight: Any, eps: Any = None, cast_float: Any = None) -> Any:
         """``(normed, summed)`` for residual-add + scaled rmsnorm, eager semantics.
 
         Mirrors the decomposed chain exactly: the add rounds in the input
@@ -1920,7 +1921,28 @@ class Codegen2GraphModel(nn.Module):
         ``cast_float`` is set, the normalized value is cast back before the
         weight multiply. ``None`` eps/cast_float fall back to the builtin
         defaults (1e-6 / True).
+
+        ``fused_norm_kernel`` selects the implementation: ``"torch"`` (the
+        default eager decomposition) or ``"triton"``
+        (:func:`synapse.axon.codegen2_torch.fused_norm_kernels.triton_fused_add_rmsnorm`,
+        an explicit opt-in bound by the fleet runner; unsupported
+        configurations raise there, no silent fallbacks).
         """
+        kernel = self.fused_norm_kernel
+        if kernel == "triton":
+            from synapse.axon.codegen2_torch.fused_norm_kernels import triton_fused_add_rmsnorm
+
+            return triton_fused_add_rmsnorm(
+                x,
+                residual,
+                weight,
+                eps=1e-6 if eps is None else float(eps),
+                cast_float=True if cast_float is None else bool(cast_float),
+            )
+        if kernel != "torch":
+            raise ValueError(
+                f"unknown fused_norm_kernel {kernel!r} (expected 'torch' or 'triton')"
+            )
         summed = x + residual
         eps_value = 1e-6 if eps is None else float(eps)
         do_cast = True if cast_float is None else bool(cast_float)
@@ -3860,8 +3882,14 @@ class _DirectTorchEmitter:
         add(lines, 8, "rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)")
         add(lines, 8, "return (x * cos) + (rotated * sin)")
         add(lines, 4, "")
-        add(lines, 4, "@classmethod")
-        add(lines, 4, "def _fused_add_rmsnorm(cls, x, residual, weight, eps=None, cast_float=None):")
+        add(lines, 4, "fused_norm_kernel = 'torch'")
+        add(lines, 4, "def _fused_add_rmsnorm(self, x, residual, weight, eps=None, cast_float=None):")
+        add(lines, 8, "kernel = self.fused_norm_kernel")
+        add(lines, 8, "if kernel == 'triton':")
+        add(lines, 12, "from synapse.axon.codegen2_torch.fused_norm_kernels import triton_fused_add_rmsnorm")
+        add(lines, 12, "return triton_fused_add_rmsnorm(x, residual, weight, eps=1e-6 if eps is None else float(eps), cast_float=True if cast_float is None else bool(cast_float))")
+        add(lines, 8, "if kernel != 'torch':")
+        add(lines, 12, "raise ValueError(f\"unknown fused_norm_kernel {kernel!r} (expected 'torch' or 'triton')\")")
         add(lines, 8, "summed = x + residual")
         add(lines, 8, "eps_value = 1e-6 if eps is None else float(eps)")
         add(lines, 8, "do_cast = True if cast_float is None else bool(cast_float)")

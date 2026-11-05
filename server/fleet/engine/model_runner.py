@@ -78,6 +78,16 @@ class ModelRunner:
                 "(the Triton decode kernel is CUDA-only; use kv_kernel=metal "
                 "on mps)"
             )
+        if config.norm_kernel == "triton" and self.device.type != "cuda":
+            raise ValueError(
+                f"norm_kernel=triton requires device cuda; got {config.device!r} "
+                "(the Triton fused-norm kernel is CUDA-only)"
+            )
+        # Same explicit opt-in pattern as the decode kernel: the artifact
+        # ships with the eager decomposition ("torch"); the runner rebinds the
+        # model's fused-norm kernel choice before any CUDA-graph capture, and
+        # per-call shape/dtype rules raise loudly inside the kernel wrapper.
+        self.model.fused_norm_kernel = config.norm_kernel
         self.sampler = Sampler()
         # Decode-step CUDA-graph capture: a torch-RUNTIME capability gated on
         # device support, not a backend branch (see engine/cudagraphs.py).

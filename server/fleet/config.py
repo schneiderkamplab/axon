@@ -63,6 +63,14 @@ class Config:
     # constraints raised loudly; prefill keeps the composed varlen path
     # either way.
     kv_kernel: str = "torch"
+    # Residual-add + rmsnorm kernel for the _fused_add_rmsnorm sites (fleet
+    # addition): "torch" runs the eager decomposition (the artifact default);
+    # "triton" binds the fused Triton kernel
+    # (synapse/axon/codegen2_torch/fused_norm_kernels.py) onto the model —
+    # cuda device, float16/float32 tensors, cast_float sites only. All
+    # constraints raised loudly; the eager path stays available per-call
+    # rules in the kernel wrapper.
+    norm_kernel: str = "torch"
     # Prefill masking mode of the served artifact (fleet addition, not in
     # upstream nano-vllm): True for causal decoders, False for PrefixLM
     # artifacts (bidirectional attention over the prompt region). Set by
@@ -74,6 +82,9 @@ class Config:
         assert self.kv_kernel in ("torch", "metal", "triton"), (
             f"kv_kernel must be 'torch', 'metal', or 'triton', "
             f"got {self.kv_kernel!r}"
+        )
+        assert self.norm_kernel in ("torch", "triton"), (
+            f"norm_kernel must be 'torch' or 'triton', got {self.norm_kernel!r}"
         )
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = ModelConfigView(self.model_config)

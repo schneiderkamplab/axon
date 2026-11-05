@@ -329,6 +329,7 @@ def _fleet_session(
     num_kvcache_blocks: int | None = None,
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
+    norm_kernel: str | None = None,
     enforce_eager: bool | None = None,
     backend_intrinsics: str | None = None,
 ) -> "FleetSession":
@@ -373,6 +374,8 @@ def _fleet_session(
         sizing["pool_memory_fraction"] = pool_memory_fraction
     if kv_kernel is not None:
         sizing["kv_kernel"] = kv_kernel
+    if norm_kernel is not None:
+        sizing["norm_kernel"] = norm_kernel
     if enforce_eager is not None:
         sizing["enforce_eager"] = enforce_eager
     return FleetSession(
@@ -423,6 +426,7 @@ def serve(
     num_kvcache_blocks: int | None = None,
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
+    norm_kernel: str | None = None,
     enforce_eager: bool | None = None,
     backend_intrinsics: str | None = None,
     max_batch_size: int | None = None,
@@ -438,9 +442,10 @@ def serve(
     backend — and with it the device — implicitly, so an explicit device
     there is rejected rather than silently ignored. ``max_model_len`` /
     ``max_num_seqs`` / ``num_kvcache_blocks`` / ``pool_memory_fraction`` /
-    ``kv_kernel`` / ``backend_intrinsics`` are fleet-only; left unset the pool
-    sizes itself from the device's recommended memory minus the resident
-    weights and decode runs the composed torch attention path.
+    ``kv_kernel`` / ``norm_kernel`` / ``backend_intrinsics`` are fleet-only;
+    left unset the pool sizes itself from the device's recommended memory
+    minus the resident weights and decode runs the composed torch attention
+    path over the eager fused-norm decomposition.
     """
     if engine == "fleet":
         session: _AnySession = _fleet_session(
@@ -453,14 +458,16 @@ def serve(
             num_kvcache_blocks=num_kvcache_blocks,
             pool_memory_fraction=pool_memory_fraction,
             kv_kernel=kv_kernel,
+            norm_kernel=norm_kernel,
             enforce_eager=enforce_eager,
             backend_intrinsics=backend_intrinsics,
         )
     elif engine == "encoder":
-        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or enforce_eager is not None or backend_intrinsics is not None:
+        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or norm_kernel is not None or enforce_eager is not None or backend_intrinsics is not None:
             raise ValueError(
                 "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
-                "--pool-memory-fraction / --kv-kernel / --enforce-eager / "
+                "--pool-memory-fraction / --kv-kernel / --norm-kernel / "
+                "--enforce-eager / "
                 "--intrinsics apply to "
                 "the fleet engine; "
                 "the encoder engine batches plain forwards and has no KV pool"
@@ -545,6 +552,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
     parser.add_argument("--pool-memory-fraction", type=float, default=None, help="fleet: fraction of the device's recommended memory for weights + KV pool (default 0.6)")
     parser.add_argument("--kv-kernel", choices=["torch", "metal", "triton"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size; triton = fused Triton kernel, cuda + fp16/f32 pools + power-of-two head_dim)")
+    parser.add_argument("--norm-kernel", choices=["torch", "triton"], default=None, help="fleet: kernel for the fused residual-add+rmsnorm sites (default torch = eager decomposition; triton = one fused Triton launch per site, cuda + fp16/f32 only)")
     parser.add_argument("--enforce-eager", action="store_true", help="fleet: disable decode-step CUDA-graph capture (eager decode path)")
     parser.add_argument("--intrinsics", default=None, help="fleet: graph backend intrinsics spec for the serving compile (default: codegen2-torch:__torch_paged_attention only; e.g. 'codegen2-torch:*,-__torch_sdpa,__torch_paged_attention' grants the default fused fast paths minus a conflicting one plus the paged kernel; '*' = defaults, '-name' = exclude, names may carry the __torch_ prefix or not)")
     parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
@@ -566,6 +574,7 @@ def main(argv: list[str] | None = None) -> None:
         num_kvcache_blocks=args.num_kvcache_blocks,
         pool_memory_fraction=args.pool_memory_fraction,
         kv_kernel=args.kv_kernel,
+        norm_kernel=args.norm_kernel,
         enforce_eager=args.enforce_eager or None,
         backend_intrinsics=args.intrinsics,
         max_batch_size=args.max_batch_size,
