@@ -608,6 +608,24 @@ def _expert_bank_lookup_from_state(state: dict[str, torch.Tensor], path: str) ->
     return None
 
 
+def _cuda_grouped_mm_supported(device: torch.device) -> bool:
+    """Whether ``torch``'s grouped_mm CUDA kernels can run on this device.
+
+    The kernels require compute capability 9.0+ (Hopper). On older GPUs the
+    attribute still exists, so an ``hasattr``-only guard would select the
+    grouped path and then raise at call time; the per-expert ``mm`` fallback
+    must be chosen up front instead.
+    """
+    if device.type != "cuda":
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        major, _ = torch.cuda.get_device_capability(index)
+    except Exception:
+        return False
+    return major >= 9
+
+
 def _grouped_expert_linear_torch(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -635,9 +653,9 @@ def _grouped_expert_linear_torch(
     histc_input = expert_ids_g.float() if weight.device.type in ("cpu", "mps") else expert_ids_g.int()
     tokens_per_expert = torch.histc(histc_input, bins=weight.shape[0], min=0, max=weight.shape[0] - 1)
     offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
-    if hasattr(torch.nn.functional, "grouped_mm") and weight.device.type == "cuda":
+    if hasattr(torch.nn.functional, "grouped_mm") and _cuda_grouped_mm_supported(weight.device):
         y_g = torch.nn.functional.grouped_mm(x_run, grouped_weight, offs=offsets)
-    elif hasattr(torch, "_grouped_mm") and weight.device.type == "cuda":
+    elif hasattr(torch, "_grouped_mm") and _cuda_grouped_mm_supported(weight.device):
         y_g = torch._grouped_mm(x_run, grouped_weight, offs=offsets)
     else:
         y_g = x_run.new_empty((x_run.shape[0], out_dim))
@@ -4090,9 +4108,9 @@ class _DirectTorchEmitter:
         add(lines, 8, "histc_input = expert_ids_g.float() if weight.device.type in ('cpu', 'mps') else expert_ids_g.int()")
         add(lines, 8, "tokens_per_expert = torch.histc(histc_input, bins=weight.shape[0], min=0, max=weight.shape[0] - 1)")
         add(lines, 8, "offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)")
-        add(lines, 8, "if hasattr(torch.nn.functional, 'grouped_mm') and weight.device.type == 'cuda':")
+        add(lines, 8, "if hasattr(torch.nn.functional, 'grouped_mm') and _cuda_grouped_mm_supported(weight.device):")
         add(lines, 12, "y_g = torch.nn.functional.grouped_mm(x_run, grouped_weight, offs=offsets)")
-        add(lines, 8, "elif hasattr(torch, '_grouped_mm') and weight.device.type == 'cuda':")
+        add(lines, 8, "elif hasattr(torch, '_grouped_mm') and _cuda_grouped_mm_supported(weight.device):")
         add(lines, 12, "y_g = torch._grouped_mm(x_run, grouped_weight, offs=offsets)")
         add(lines, 8, "else:")
         add(lines, 12, "y_g = x_run.new_empty((x_run.shape[0], out_dim))")
@@ -4194,9 +4212,9 @@ class _DirectTorchEmitter:
         add(lines, 8, "histc_input = expert_ids_g.float() if weight.device.type in ('cpu', 'mps') else expert_ids_g.int()")
         add(lines, 8, "tokens_per_expert = torch.histc(histc_input, bins=weight.shape[0], min=0, max=weight.shape[0] - 1)")
         add(lines, 8, "offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)")
-        add(lines, 8, "if hasattr(torch.nn.functional, 'grouped_mm') and weight.device.type == 'cuda':")
+        add(lines, 8, "if hasattr(torch.nn.functional, 'grouped_mm') and _cuda_grouped_mm_supported(weight.device):")
         add(lines, 12, "y_g = torch.nn.functional.grouped_mm(x_run, grouped_weight, offs=offsets)")
-        add(lines, 8, "elif hasattr(torch, '_grouped_mm') and weight.device.type == 'cuda':")
+        add(lines, 8, "elif hasattr(torch, '_grouped_mm') and _cuda_grouped_mm_supported(weight.device):")
         add(lines, 12, "y_g = torch._grouped_mm(x_run, grouped_weight, offs=offsets)")
         add(lines, 8, "else:")
         add(lines, 12, "y_g = x_run.new_empty((x_run.shape[0], out_dim))")
@@ -6671,7 +6689,7 @@ def emit_model_code_from_graph_ir(
             "import torch",
             "from torch import nn",
             "from torch.nn import functional as F",
-            "from synapse.axon.codegen2_torch.core import _materialize_joined_parameter, _materialize_packed_parameters",
+            "from synapse.axon.codegen2_torch.core import _cuda_grouped_mm_supported, _materialize_joined_parameter, _materialize_packed_parameters",
             "from synapse.axon.codegen2_common import (",
             "    compose_path as _common_compose_path,",
             "    config_value as _common_config_value,",
