@@ -79,6 +79,23 @@ class ModelRunner:
     def allocate_kv_cache(self) -> None:
         config = self.config
         hf_config = config.hf_config
+        # The pool dtype follows the model's COMPUTE dtype, not the
+        # checkpoint's hf_config.dtype: attention composes q/k/v (model
+        # dtype) with pool reads (pool dtype) inside one SDPA call, so a
+        # mismatch — e.g. --dtype float16 over a bfloat16 checkpoint — is
+        # rejected by SDPA at the first request. The two only coincide when
+        # no dtype override is given. Serving artifacts carry their weights
+        # in ``state_dict_tensors`` rather than registered parameters, so
+        # probe whichever holds the weights.
+        state = getattr(self.model, "state_dict_tensors", None)
+        weight_tensor = (
+            next((t for t in state.values() if torch.is_tensor(t)), None)
+            if state
+            else next(self.model.parameters(), None)
+        )
+        self.pool_dtype = (
+            weight_tensor.dtype if weight_tensor is not None else hf_config.dtype
+        )
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = (
             getattr(hf_config, "head_dim", None)
@@ -96,7 +113,7 @@ class ModelRunner:
             self.block_size,
             num_kv_heads,
             head_dim,
-            dtype=hf_config.dtype,
+            dtype=self.pool_dtype,
             device=self.device,
         )
         bound = 0
@@ -138,7 +155,7 @@ class ModelRunner:
         """
         bytes_per_block = (
             num_layers * 2 * num_kv_heads * head_dim * self.block_size
-            * self.config.hf_config.dtype.itemsize
+            * self.pool_dtype.itemsize
         )
         fraction = self.config.pool_memory_fraction
         budget = _device_memory_budget(self.device)
