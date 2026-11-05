@@ -51,6 +51,7 @@ from synapse.axon.graph_ir.optimize import (
 )
 
 torch = pytest.importorskip("torch")
+import torch.nn.functional as F  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 QWEN3_AXON = REPO / "synapse" / "models" / "qwen3" / "generic-qwen3.axon"
@@ -1659,6 +1660,116 @@ def test_qwen3_moe_serving_graph_fuses_router_and_swiglu(
         for operand in node.inputs:
             if isinstance(operand, GraphExpr):
                 assert operand.op.name != "core.binary./"
+
+
+def test_swiglu_emitted_decomposition_matches_reference() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import emit_model_code_from_graph_ir
+
+    restore = _with_stage3_declared()
+    try:
+        fused = optimize_graph_program(
+            _swiglu_synthetic_program(),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:__torch_paged_attention"),
+        )
+    finally:
+        restore()
+    assert len(_swiglu_fused_nodes(fused)) == 1
+
+    namespace: dict[str, object] = {}
+    exec(emit_model_code_from_graph_ir(fused), namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    model = model_cls.from_state_dict({})
+    gen = torch.Generator().manual_seed(11)
+    gate = torch.randn(2, 3, 8, generator=gen, dtype=torch.float16)
+    up = torch.randn(2, 3, 8, generator=gen, dtype=torch.float16)
+    result = model.forward(g=gate, u=up, u_src=torch.zeros_like(gate))
+    # a single-output main forward returns the bare tensor
+    assert torch.equal(result, F.silu(gate) * up)
+    assert result.dtype == torch.float16
+
+
+def test_swiglu_interpreter_fused_matches_reference_chain() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import Codegen2GraphModel
+
+    restore = _with_stage3_declared()
+    try:
+        fused = optimize_graph_program(
+            _swiglu_synthetic_program(),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:__torch_paged_attention"),
+        )
+    finally:
+        restore()
+    assert len(_swiglu_fused_nodes(fused)) == 1
+
+    gen = torch.Generator().manual_seed(11)
+    gate = torch.randn(2, 3, 8, generator=gen, dtype=torch.float16)
+    up = torch.randn(2, 3, 8, generator=gen, dtype=torch.float16)
+    model = Codegen2GraphModel(graph=fused, state_dict={})
+    result = model.forward(g=gate, u=up, u_src=torch.zeros_like(gate))
+    assert torch.equal(result, F.silu(gate) * up)
+
+
+def test_softmax_topk_emitted_decomposition_matches_reference() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import emit_model_code_from_graph_ir
+
+    restore = _with_stage3_declared()
+    try:
+        fused = optimize_graph_program(
+            _router_synthetic_program(k_literal=True),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:__torch_paged_attention"),
+        )
+    finally:
+        restore()
+    assert len(_softmax_topk_fused_nodes(fused)) == 1
+
+    namespace: dict[str, object] = {}
+    exec(emit_model_code_from_graph_ir(fused), namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    model = model_cls.from_state_dict({})
+    gen = torch.Generator().manual_seed(13)
+    logits = torch.randn(2, 3, 8, generator=gen, dtype=torch.float32)
+    x = torch.randn(2, 3, 4, generator=gen, dtype=torch.float16)
+    result = model.forward(logits=logits, x=x)
+
+    probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+    values, indices = torch.topk(probs, 3, dim=-1, largest=True, sorted=False)
+    denom = torch.cumsum(values, dim=-1)[..., 2:3]
+    expected_w = (values / denom).to(dtype=x.dtype)
+    assert torch.equal(result["out_w"], expected_w)
+    assert torch.equal(result["out_i"], indices)
+    assert result["out_w"].dtype == torch.float16
+    assert result["out_i"].dtype == torch.int64
+
+
+def test_softmax_topk_interpreter_fused_matches_reference_chain() -> None:
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import Codegen2GraphModel
+
+    restore = _with_stage3_declared()
+    try:
+        fused = optimize_graph_program(
+            _router_synthetic_program(k_literal=True),
+            config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch:__torch_paged_attention"),
+        )
+    finally:
+        restore()
+    assert len(_softmax_topk_fused_nodes(fused)) == 1
+
+    gen = torch.Generator().manual_seed(13)
+    logits = torch.randn(2, 3, 8, generator=gen, dtype=torch.float32)
+    x = torch.randn(2, 3, 4, generator=gen, dtype=torch.float16)
+    model = Codegen2GraphModel(graph=fused, state_dict={})
+    result = model.forward(logits=logits, x=x)
+
+    probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+    values, indices = torch.topk(probs, 3, dim=-1, largest=True, sorted=False)
+    denom = torch.cumsum(values, dim=-1)[..., 2:3]
+    expected_w = (values / denom).to(dtype=x.dtype)
+    assert torch.equal(result["out_w"], expected_w)
+    assert torch.equal(result["out_i"], indices)
 
 
 def test_softmax_topk_renormalization_is_order_independent() -> None:

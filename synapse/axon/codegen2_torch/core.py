@@ -2023,6 +2023,34 @@ class Codegen2GraphModel(nn.Module):
         k_rotated = torch.cat((-k_normed[..., half:], k_normed[..., :half]), dim=-1)
         return (q_normed * cos) + (q_rotated * sin), (k_normed * cos) + (k_rotated * sin)
 
+    def _fused_swiglu(self, gate: Any, up: Any) -> Any:
+        """``silu(gate) * up`` for the FFN activation, eager semantics.
+
+        Mirrors the decomposed chain operation-for-operation (``F.silu`` on
+        the gate, then the binary multiply), so the eager lowering is
+        bitwise-equal to the unfused sites it replaces.
+        """
+        activated = F.silu(gate)
+        left, right = self._align_pair(activated, up, prefer="right")
+        return left * right
+
+    def _fused_softmax_topk(self, logits: Any, k: Any) -> Any:
+        """``(renormalized_topk_weights, topk_indices)`` for MoE routing, eager semantics.
+
+        Mirrors the ``softmax_topk_router`` glue operation-for-operation:
+        float32 softmax over the last dim, unsorted largest-k topk, then the
+        renormalization of the selected weights by their own sum — expressed
+        (like the builtin) as ``cumsum(values)[..., k-1:k]``, whose last
+        element is the full selected sum for any topk ordering. Bitwise-equal
+        to the unfused chain it replaces.
+        """
+        probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+        values, indices = torch.topk(probs, k, dim=-1, largest=True, sorted=False)
+        cumsum = torch.cumsum(values, dim=-1)
+        denom = torch.narrow(cumsum, -1, int(k) - 1, 1)
+        left, right = self._align_pair(values, denom, prefer="right")
+        return left / right, indices
+
     _sdpa_mask_cache: dict = {}
 
     @classmethod
@@ -2633,6 +2661,18 @@ class Codegen2GraphModel(nn.Module):
                     args[0], args[1], q_weight, k_weight, args[4], args[5], eps=eps, cast_float=cast_float
                 )
             )
+            return True
+
+        if primitive == "fused_swiglu":
+            if len(args) != 2:
+                raise ValueError("_fused_swiglu expects gate and up")
+            out(self._fused_swiglu(args[0], args[1]))
+            return True
+
+        if primitive == "fused_softmax_topk":
+            if len(args) != 2:
+                raise ValueError("_fused_softmax_topk expects logits and k")
+            out(self._fused_softmax_topk(args[0], args[1]))
             return True
 
         if primitive == "conv1d":
@@ -4003,6 +4043,16 @@ class _DirectTorchEmitter:
         add(lines, 8, "q_rotated = torch.cat((-q_normed[..., half:], q_normed[..., :half]), dim=-1)")
         add(lines, 8, "k_rotated = torch.cat((-k_normed[..., half:], k_normed[..., :half]), dim=-1)")
         add(lines, 8, "return (q_normed * cos) + (q_rotated * sin), (k_normed * cos) + (k_rotated * sin)")
+        add(lines, 4, "")
+        add(lines, 4, "def _fused_swiglu(self, gate, up):")
+        add(lines, 8, "return F.silu(gate) * up")
+        add(lines, 4, "")
+        add(lines, 4, "def _fused_softmax_topk(self, logits, k):")
+        add(lines, 8, "probs = F.softmax(logits, dim=-1, dtype=torch.float32)")
+        add(lines, 8, "values, indices = torch.topk(probs, k, dim=-1, largest=True, sorted=False)")
+        add(lines, 8, "cumsum = torch.cumsum(values, dim=-1)")
+        add(lines, 8, "denom = torch.narrow(cumsum, -1, k - 1, 1)")
+        add(lines, 8, "return values / denom, indices")
         add(lines, 4, "")
         add(lines, 4, "_sdpa_mask_cache = {}")
         add(lines, 4, "@classmethod")
@@ -6531,6 +6581,14 @@ class _DirectTorchEmitter:
                 f"self._fused_qk_norm_rope({args[0]}, {args[1]}, self._param({args[2]}), "
                 f"self._param({args[3]}), {args[4]}, {args[5]}, {eps}, {cast_float})"
             )
+        if primitive == "fused_swiglu":
+            if len(args) != 2:
+                raise ValueError("_fused_swiglu expects gate and up")
+            return f"self._fused_swiglu({args[0]}, {args[1]})"
+        if primitive == "fused_softmax_topk":
+            if len(args) != 2:
+                raise ValueError("_fused_softmax_topk expects logits and k")
+            return f"self._fused_softmax_topk({args[0]}, {args[1]})"
         if primitive == "conv1d":
             return f"self._conv1d({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]}, {args[5]}, {args[6]}, {args[7]})"
         if primitive == "tensor_like":

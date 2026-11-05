@@ -327,7 +327,14 @@ _FUSED_SWIGLU_OP = "_fused_swiglu"
 _FUSED_SOFTMAX_TOPK_OP = "_fused_softmax_topk"
 
 _NEUTRAL_FUSED_OPS_BY_TARGET: dict[str, frozenset[str]] = {
-    "codegen2-torch": frozenset({_FUSED_ADD_RMSNORM_OP, _FUSED_QK_NORM_ROPE_OP}),
+    "codegen2-torch": frozenset(
+        {
+            _FUSED_ADD_RMSNORM_OP,
+            _FUSED_QK_NORM_ROPE_OP,
+            _FUSED_SWIGLU_OP,
+            _FUSED_SOFTMAX_TOPK_OP,
+        }
+    ),
 }
 
 
