@@ -32,6 +32,8 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--kv-kernel", default=None, choices=["torch", "metal", "triton"],
                         help="decode-attention kernel over the paged pool (default torch)")
+    parser.add_argument("--intrinsics", default=None,
+                        help="graph backend intrinsics spec (e.g. 'codegen2-torch:*,__torch_paged_attention'; default: paged attention only)")
     args = parser.parse_args()
 
     import torch
@@ -44,6 +46,7 @@ def main() -> None:
         dtype=args.dtype,
         device=args.device,
         kv_kernel=args.kv_kernel,
+        backend_intrinsics=args.intrinsics,
     )
     params = GenerateParams(max_new_tokens=args.tokens, temperature=0.0)
 

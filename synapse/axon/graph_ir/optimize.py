@@ -257,6 +257,15 @@ def _default_backend_intrinsics(target: str) -> frozenset[str]:
 
 
 def _parse_backend_intrinsics(value: str | None) -> tuple[str | None, frozenset[str]]:
+    """Parse a ``target[:selector]`` backend-intrinsics spec.
+
+    Selector grammar: ``*``/``all`` grants the target's default fast-path set
+    (opt-in-only intrinsics excluded); explicit names grant those intrinsics;
+    ``-name`` excludes one after the union. ``*,<opt-in-only-name>`` is the
+    way to add e.g. the serving-profile paged-attention kernel on top of the
+    defaults; ``*,-<name>,<opt-in-only-name>`` opts out of a conflicting
+    default (the loud co-enablement checks still apply to what remains).
+    """
     if value is None:
         return None, frozenset()
     raw = str(value).strip()
@@ -273,10 +282,32 @@ def _parse_backend_intrinsics(value: str | None) -> tuple[str | None, frozenset[
     allowed_intrinsics = _BACKEND_INTRINSICS_BY_TARGET[target]
     if not sep or selector_text.strip() in {"", "*", "all"}:
         return target, _default_backend_intrinsics(target)
-    selected = {_normalize_backend_intrinsic_name(item, target=target) for item in selector_text.split(",")}
-    if "*" in selected or "all" in selected:
-        return target, _default_backend_intrinsics(target)
-    return target, frozenset(selected)
+    names: set[str] = set()
+    excludes: set[str] = set()
+    for item in selector_text.split(","):
+        token = item.strip()
+        if not token:
+            raise ValueError("empty backend intrinsic selector")
+        if token.startswith("-"):
+            negated = token[1:].strip()
+            if not negated:
+                raise ValueError("empty backend intrinsic exclusion")
+            excludes.add(_normalize_backend_intrinsic_name(negated, target=target))
+        else:
+            names.add(_normalize_backend_intrinsic_name(token, target=target))
+    if "*" in names or "all" in names:
+        # "*,<name>" unions the target's default fast-path set with the named
+        # intrinsics — how an opt-in-only intrinsic (e.g. the serving-profile
+        # paged-attention kernel) is added on top of the defaults. Dropping
+        # the names here would silently discard the explicit opt-in.
+        names.discard("*")
+        names.discard("all")
+        enabled = _default_backend_intrinsics(target) | names
+    else:
+        enabled = names
+    if excludes:
+        enabled = enabled - excludes
+    return target, frozenset(enabled)
 
 
 def _backend_intrinsic_enabled(enabled: frozenset[str], name: str) -> bool:
