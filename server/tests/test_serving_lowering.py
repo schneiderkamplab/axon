@@ -51,14 +51,22 @@ def test_paged_intrinsic_is_a_registered_torch_intrinsic() -> None:
 
 def test_paged_and_sdpa_intrinsics_conflict_loudly() -> None:
     from synapse.axon.graph_ir.optimize import (
-        _check_conflicting_torch_intrinsics,
+        _check_conflicting_paged_intrinsics,
     )
 
-    _check_conflicting_torch_intrinsics(frozenset({"__torch_sdpa"}))
-    _check_conflicting_torch_intrinsics(frozenset({"__torch_paged_attention"}))
+    _check_conflicting_paged_intrinsics("__torch_paged_attention", frozenset({"__torch_sdpa"}))
+    _check_conflicting_paged_intrinsics("__torch_paged_attention", frozenset({"__torch_paged_attention"}))
     with pytest.raises(ValueError, match="conflicting backend intrinsics"):
-        _check_conflicting_torch_intrinsics(
-            frozenset({"__torch_sdpa", "__torch_paged_attention"})
+        _check_conflicting_paged_intrinsics(
+            "__torch_paged_attention",
+            frozenset({"__torch_sdpa", "__torch_paged_attention"}),
+        )
+    # The jax pairing composes the same way.
+    _check_conflicting_paged_intrinsics("__jax_paged_attention", frozenset({"__jax_sdpa"}))
+    with pytest.raises(ValueError, match="conflicting backend intrinsics"):
+        _check_conflicting_paged_intrinsics(
+            "__jax_paged_attention",
+            frozenset({"__jax_sdpa", "__jax_paged_attention"}),
         )
     # And the full optimizer dispatch rejects the combination too, before any
     # phase runs (an empty pass-through program is enough).
@@ -96,7 +104,7 @@ def test_paged_and_sdpa_intrinsics_conflict_loudly() -> None:
 
 
 def test_serving_transform_shape(paged_program) -> None:
-    from synapse.axon.codegen2_torch.serving import lower_graph_for_serving
+    from synapse.axon.codegen2_common.serving import lower_graph_for_serving
 
     graph, _ = paged_program
     new_graph, meta = lower_graph_for_serving(graph)

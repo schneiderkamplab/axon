@@ -30,6 +30,7 @@ from synapse.axon import (
 
 __all__ = [
     "JAX_INTRINSICS_SPEC",
+    "JAX_PAGED_INTRINSICS",
     "MLX_INTRINSICS_SPEC",
     "TORCH_PAGED_INTRINSICS",
     "default_checkpoint_dir",
@@ -52,13 +53,14 @@ JAX_INTRINSICS_SPEC = "codegen2-jax:__jax_sdpa"
 # Intrinsics the codegen2-jax emitter actually lowers. Anything else a spec
 # requests is rejected loudly at load time instead of emitting an artifact
 # that raises on first forward.
-_JAX_IMPLEMENTED_INTRINSICS = frozenset({"__jax_sdpa"})
+_JAX_IMPLEMENTED_INTRINSICS = frozenset({"__jax_sdpa", "__jax_paged_attention"})
 
 # The serving-profile pairing (see load_torch_model): the paged kernel is an
 # explicit opt-in and is paired with emit_profile='serving' in both
 # directions. The fleet engine must never load a serving artifact any other
 # way.
 TORCH_PAGED_INTRINSICS = "codegen2-torch:__torch_paged_attention"
+JAX_PAGED_INTRINSICS = "codegen2-jax:__jax_paged_attention"
 
 _VALID_EMIT_PROFILES = {"inference", "serving"}
 
@@ -282,6 +284,7 @@ def load_jax_model(
     optimize_ast: bool = True,
     backend_intrinsics: str | None = JAX_INTRINSICS_SPEC,
     param_devices: Sequence[str] | None = None,
+    emit_profile: str = "inference",
 ) -> Any:
     """Compile a materialized ``.axon`` file and instantiate the JAX model.
 
@@ -291,17 +294,23 @@ def load_jax_model(
     by ``codegen2-jax`` — this is a separate compile of the same source, not a
     torch model re-wrapped at load time.
 
-    The codegen2-jax emitter currently supports only the inference profile
-    (no paged/serving artifact and no ``__jax_paged_attention`` equivalent),
-    so there is no ``emit_profile`` parameter. Rope lowers generically and is
-    parity-tested; ``__jax_rope`` is declared but unimplemented, and any spec
-    requesting an unimplemented intrinsic is rejected here instead of emitted
-    as a model that raises on first forward.
+    ``emit_profile="serving"`` produces the fleet-runner artifact (paged
+    attention over an engine-owned functional pool, no decode loop) and is
+    paired with the ``__jax_paged_attention`` intrinsic in both directions,
+    exactly like the torch serving path.
+
+    Rope lowers generically and is parity-tested; ``__jax_rope`` is declared
+    but unimplemented, and any spec requesting an unimplemented intrinsic is
+    rejected here instead of emitted as a model that raises on first forward.
 
     ``param_devices`` places the converted parameters (a sequence of JAX
     device strings such as ``("cuda:0",)``; ``None`` keeps JAX's default
     placement, matching the harness's ``AXON_JAX_PARAM_DEVICES`` handling).
     """
+    if emit_profile not in _VALID_EMIT_PROFILES:
+        raise ValueError(
+            f"emit_profile must be one of {sorted(_VALID_EMIT_PROFILES)}, got {emit_profile!r}"
+        )
     enabled = _jax_backend_intrinsics_enabled(backend_intrinsics)
     unimplemented = sorted(enabled - _JAX_IMPLEMENTED_INTRINSICS)
     if unimplemented:
@@ -311,6 +320,14 @@ def load_jax_model(
             "Emitting them would produce a model that raises at runtime; the "
             "loader refuses instead. Implemented JAX intrinsics: "
             f"{sorted(_JAX_IMPLEMENTED_INTRINSICS)}."
+        )
+    serving_paged = "__jax_paged_attention" in enabled
+    if serving_paged != (emit_profile == "serving"):
+        raise ValueError(
+            "the __jax_paged_attention intrinsic and emit_profile='serving' are a "
+            f"paired opt-in: intrinsic enabled={serving_paged}, emit_profile={emit_profile!r}. "
+            "The paged kernel is never injected implicitly, and the serving profile is "
+            "never emitted without it."
         )
     path = Path(axon_path).resolve()
     if not path.exists():
@@ -333,6 +350,7 @@ def load_jax_model(
         model_config=model_config,
         # `profile` is the optional timing-profiler flag and must stay False.
         profile=False,
+        emit_profile=emit_profile,
     )
     model_cls = _exec_generated_class(code, class_name)
 
