@@ -1559,6 +1559,14 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         bucket. Metadata is int32 (jit cannot read host context globals);
         ``positions`` stays int through the state tuple for exact masking and
         the graph casts it to float where rope math needs it.
+
+        ``kv_pool`` is DONATED to the jit call: the functional kernel's
+        output pool can then alias the input buffer instead of doubling the
+        pool's device footprint (a 65-block fp32 pool is 3.5 GiB; two live
+        copies plus weights exhaust an 11 GiB GPU). The contract for callers
+        follows: the pool argument is consumed by the call — keep no usable
+        reference to it afterwards and rebind from the returned ``new_kv``
+        (the fleet runner does exactly that).
         """
         main = self.modules_by_name[self.program.main_module]
         add = self._add
@@ -1606,7 +1614,7 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 4, "")
         add(lines, 4, "def forward(self, input_ids=None, positions=None, kv_pool=None, block_tables=None, context_lens=None, slot_mapping=None, **inputs):")
         add(lines, 8, "if self._jit_enabled and self._compiled_serving_fn is None:")
-        add(lines, 12, "self._compiled_serving_fn = jax.jit(self._forward_serving_state)")
+        add(lines, 12, "self._compiled_serving_fn = jax.jit(self._forward_serving_state, donate_argnames=('kv_pool',))")
         add(lines, 8, "if self._jit_enabled:")
         add(lines, 12, "return self._compiled_serving_fn(self._flat_tensors, input_ids, positions, kv_pool, block_tables, context_lens, slot_mapping)")
         add(lines, 8, "return self._forward_serving_state(self._flat_tensors, input_ids, positions, kv_pool, block_tables, context_lens, slot_mapping)")

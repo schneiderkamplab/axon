@@ -8,7 +8,11 @@
 # - the paged pool is a FUNCTIONAL jnp value threaded through ``forward``
 #   explicitly (a jit-traced function cannot read ambient context globals),
 #   so every step passes (kv_pool, block_tables, context_lens, slot_mapping,
-#   positions) and rebinds the returned pool;
+#   positions) and rebinds the returned pool. The jit boundary DONATES the
+#   pool (the artifact's contract): the input buffer is consumed by the call
+#   and the output aliases it, so the pool costs one copy of device memory,
+#   not two — ``self.kv_pool`` must never be reused after a forward, only
+#   rebound from ``new_kv`` (this runner does exactly that);
 # - all metadata crosses the jit boundary as int32 arrays;
 # - decode runs bucketed ``[B, 1]`` eager jit calls (one compile per bucket
 #   pair) instead of CUDA-graph replay; padded rows park on the reserved
@@ -394,7 +398,17 @@ class JaxModelRunner:
 
 
 def _jax_device_memory_budget() -> int:
-    """The jax default device's memory ceiling in bytes (see _device_memory_budget)."""
+    """The jax default device's memory ceiling in bytes (see _device_memory_budget).
+
+    jax 0.10 devices expose no total-memory attribute, so this queries the
+    CUDA runtime directly (``cudaMemGetInfo`` via ctypes). jax gpu devices
+    map 1:1 onto the CUDA_VISIBLE_DEVICES runtime devices, so the jax device
+    index selects the runtime device. Reports TOTAL device memory, matching
+    the torch runner's cuda budget source (torch.cuda...total_memory).
+    """
+    import ctypes
+    import ctypes.util
+
     devices = jax.devices()
     if len(devices) != 1:
         raise ValueError(
@@ -402,10 +416,36 @@ def _jax_device_memory_budget() -> int:
             "pass num_kvcache_blocks explicitly"
         )
     device = devices[0]
-    total = getattr(device, "total_memory", None)
-    if not total:
+    if device.platform not in ("gpu", "cuda"):
         raise ValueError(
-            f"jax device {device} does not report total_memory; "
+            f"jax device {device} is not a GPU; pass num_kvcache_blocks explicitly"
+        )
+    index = getattr(device, "index", None)
+    if index is None:
+        index = getattr(device, "id", 0)
+    cudart = None
+    for name in ("libcudart.so.12", "libcudart.so", ctypes.util.find_library("cudart")):
+        if not name:
+            continue
+        try:
+            cudart = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if cudart is None:
+        raise ValueError(
+            "cannot load libcudart for pool sizing; pass num_kvcache_blocks explicitly"
+        )
+    free = ctypes.c_size_t()
+    total = ctypes.c_size_t()
+    if cudart.cudaSetDevice(ctypes.c_int(int(index))) != 0:
+        raise ValueError(
+            f"cudaSetDevice({index}) failed during pool sizing; "
             "pass num_kvcache_blocks explicitly"
         )
-    return int(total)
+    if cudart.cudaMemGetInfo(ctypes.byref(free), ctypes.byref(total)) != 0:
+        raise ValueError(
+            "cudaMemGetInfo failed during pool sizing; "
+            "pass num_kvcache_blocks explicitly"
+        )
+    return int(total.value)
