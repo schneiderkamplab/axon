@@ -147,6 +147,24 @@ def test_two_concurrent_streams_batch_and_match_single_stream() -> None:
         assert seen_batch_of_two, "streams never decoded together — no continuous batching"
 
 
+def test_warmup_drives_batches_and_leaves_the_engine_idle() -> None:
+    with make_session() as session:
+        # Mock vocab is 8: all-zero prompts and lengths below 8 stay in range.
+        session.warmup(concurrency=2, shapes=[3, 4, 1])
+        assert session.engine.is_finished(), "warm batches left sequences behind"
+        # Warmup must not perturb the decode contract that follows.
+        stats: dict = {}
+        tokens = drain(session.generate_ids([0], GenerateParams(max_new_tokens=4, temperature=0.0), stats))
+        assert tokens == [1, 2, 3, 4]
+        assert stats["finish_reason"] == "length"
+
+
+def test_warmup_zero_concurrency_is_a_noop() -> None:
+    with make_session() as session:
+        session.warmup(concurrency=0)
+        assert session.engine.is_finished()
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_engine_failure_reaches_subscribers_as_error() -> None:
     model = MockContextModel(vocab=VOCAB)

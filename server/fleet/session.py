@@ -28,6 +28,7 @@ from typing import Any, Iterator
 from ..detokenize import stream_text
 from ..engine import GenerateParams
 from .engine import LLMEngine
+from .engine.cudagraphs import BATCH_BUCKETS
 from .sampling_params import SamplingParams
 
 __all__ = ["FleetSession"]
@@ -139,6 +140,67 @@ class FleetSession:
             self._cancel(ticket)
 
     # ── lifecycle ───────────────────────────────────────────────────────────
+
+    def warmup(
+        self, concurrency: int = 16, shapes: list[int] | None = None
+    ) -> None:
+        """Warm the serving hot paths before the listener opens.
+
+        Without this, the FIRST mid-flight prefill of each new varlen shape
+        class pays a Triton JIT (~0.3 s) and the first decode of each batch
+        bucket pays a CUDA-graph capture — both inside serving latency (the
+        session engine's ``warm_compile`` contract, applied to the fleet
+        engine; vLLM does the same at startup). The decode bucket set is
+        bounded by the HTTP concurrency cap and ``max_num_seqs``: the
+        engine's live batch never exceeds the open-stream count nor the
+        configured per-step sequence ceiling, so larger buckets could never
+        be used. The Triton JIT key specializes integer arguments into
+        ``==1`` / ``%16==0`` / other, so the default prefill lengths (a
+        typical prompt, 16, 1) cover all three classes and any later value
+        in the same class is a cache hit; the width classes warm block
+        tables spanning 2 / 3+ columns, capped so total captures stay
+        within ``DecodeGraphCache.max_graphs``. Everything here is device-
+        and kernel-neutral orchestration — the same paths real requests
+        drive; prompts are all-zero ids (valid in any vocabulary) and the
+        batches run with ``max_tokens=2, ignore_eos=True``.
+        """
+        if concurrency <= 0:
+            return
+        shapes = [12, 16, 1] if shapes is None else list(shapes)
+        if not shapes:
+            return
+        block_size = self.engine.config.kvcache_block_size
+        max_len = self.engine.config.max_model_len
+        # The live batch never exceeds the open-stream count nor the
+        # configured per-step sequence ceiling.
+        cap = min(concurrency, self.engine.config.max_num_seqs)
+        buckets = [b for b in BATCH_BUCKETS if b <= cap]
+        # Keep total captures within DecodeGraphCache's max_graphs (8): the
+        # bucket set plus the width classes must not thrash the LRU.
+        widths = [w for w in (2, 4) if w * block_size + 8 <= max_len]
+        if len(buckets) + len(widths) > 8:
+            widths = widths[: max(8 - len(buckets), 0)]
+        for b in buckets:
+            self._run_warm_batch([[0] * shapes[i % len(shapes)] for i in range(b)])
+        for n in shapes[1:]:  # the remaining shape classes at bucket 1
+            self._run_warm_batch([[0] * n])
+        for w in widths:  # block tables spanning 2 / 3+ columns
+            self._run_warm_batch([[0] * (w * block_size - block_size // 2)])
+
+    def _run_warm_batch(self, prompts: list[list[int]]) -> None:
+        """Run one synthetic warm batch through the engine thread."""
+        sampling = SamplingParams(temperature=0.0, max_tokens=2, ignore_eos=True)
+        streams = []
+        for prompt in prompts:
+            ticket, events = self._submit(prompt, sampling)
+            streams.append(events)
+        for events in streams:
+            while True:
+                kind, payload = events.get()
+                if kind == "error":
+                    raise RuntimeError(f"fleet engine failed during warmup: {payload}")
+                if kind == "done":
+                    break
 
     def close(self) -> None:
         """Stop the engine thread. In-flight requests are abandoned."""

@@ -479,6 +479,17 @@ def serve(
             pipelined_scheduler=pipelined_scheduler,
             backend_intrinsics=backend_intrinsics,
         )
+        if warm_compile:
+            # Same build-time contract as the session engine's warm_compile:
+            # pay the prefill JITs and decode-graph captures here, not inside
+            # the first requests. Buckets are bounded by the concurrency cap
+            # (the live batch can never exceed the open-stream count).
+            warm_t0 = time.perf_counter()
+            session.warmup(concurrency=max(1, int(max_concurrency)))
+            print(
+                f"axon-serve: fleet warmup finished in {time.perf_counter() - warm_t0:.1f}s "
+                f"(prefill JIT classes + decode graphs for batch buckets <= {max_concurrency})"
+            )
     elif engine == "encoder":
         if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or norm_kernel is not None or act_kernel is not None or cache_kernel is not None or enforce_eager is not None or pipelined_scheduler is not None or backend_intrinsics is not None:
             raise ValueError(
