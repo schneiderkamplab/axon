@@ -246,7 +246,10 @@ class FleetSession:
         if ticket.seq_id is None:
             ticket.cancelled = True  # add not drained yet; it will no-op
             return
-        if self.engine.scheduler.abort(ticket.seq_id):
+        # Through the engine, not the scheduler directly: with the pipelined
+        # scheduler the engine defers deallocation for sequences whose KV the
+        # in-flight step is still writing.
+        if self.engine.abort(ticket.seq_id):
             self._finish(ticket.seq_id, "aborted")
 
     def _publish(

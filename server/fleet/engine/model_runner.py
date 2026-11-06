@@ -28,7 +28,7 @@ from ..config import Config
 from ..layers.sampler import Sampler
 from ..utils.context import get_context, reset_context, set_context
 from .cudagraphs import BATCH_BUCKETS, WIDTH_BUCKETS, DecodeGraphCache, _bucket
-from .sequence import Sequence
+from .sequence import Sequence, SequenceStatus
 
 __all__ = ["ModelRunner"]
 
@@ -107,6 +107,9 @@ class ModelRunner:
         self.capture_decode = self.device.type == "cuda" and not self.enforce_eager
         self.scratch_block: int | None = None
         self.decode_graphs: "DecodeGraphCache | None" = None
+        self.pipeline_out: Any = None
+        self.pipeline_event: Any = None
+        self._stage_pi = 0
         self.allocate_kv_cache()
         self._init_decode_staging()
         if self.capture_decode:
@@ -272,6 +275,8 @@ class ModelRunner:
         """
         self.decode_staging = None
         self.sample_staging = None
+        self.pipeline_out = None
+        self.pipeline_event = None
         if self.device.type != "cuda":
             return
         config = self.config
@@ -325,6 +330,35 @@ class ModelRunner:
             )
             sample[f"np_{name}"] = p.numpy()
         self.sample_staging = sample
+        # Pipelined-scheduler rotation: a second pinned twin of the staging
+        # layout. Booking j+1 stages into (j+1)%2 while step j's upload
+        # (j%2) may still be queued behind step j-1's replay; a buffer is
+        # only rewritten once the upload that reads it has been passed by
+        # the device (its replay in flight => its HtoD completed). Set 0 IS
+        # the legacy buffer above: the synchronous path keeps using it.
+        pin2 = torch.empty(total, dtype=torch.int64, pin_memory=True)
+        np_pin2 = pin2.numpy()
+        st = self.decode_staging
+        st["pins"] = [pin, pin2]
+        st["pin_sets"] = [
+            {
+                "ids": np_pin[:m], "pos": np_pin[m:2 * m], "slot": np_pin[2 * m:3 * m],
+                "lens": np_pin[3 * m:4 * m], "bt": np_pin[4 * m:].reshape(m, ws),
+            },
+            {
+                "ids": np_pin2[:m], "pos": np_pin2[m:2 * m], "slot": np_pin2[2 * m:3 * m],
+                "lens": np_pin2[3 * m:4 * m], "bt": np_pin2[4 * m:].reshape(m, ws),
+            },
+        ]
+        # Async token readback (pipelined scheduler, cuda): the sampled
+        # tokens go DtoH into a pinned buffer and an event is recorded per
+        # launch; the next tick synchronizes the event before resolving the
+        # step, so the host stays exactly one step behind the device.
+        self.pipeline_out = torch.empty(
+            config.max_num_seqs, dtype=torch.int64, pin_memory=True
+        )
+        self.pipeline_event = torch.cuda.Event()
+        self._stage_pi = 1
         print(
             f"fleet: decode step staged into one pinned upload "
             f"(ids/pos/slot/lens/bt, {total * 8 / 1024:.0f} KiB pinned + device, "
@@ -570,6 +604,160 @@ class ModelRunner:
             "all_topk_disabled": all(top_k <= 0 for top_k in top_ks),
             "all_topp_disabled": all(top_p >= 1.0 for top_p in top_ps),
         }
+
+    # ── pipelined launch ────────────────────────────────────────────────────
+
+    def stage_booking(self, booking: dict) -> None:
+        """Write a booked decode step's metadata into the pinned staging.
+
+        Called at booking time — right after the previous launch, so the
+        write overlaps the in-flight step. The ids column is NOT written
+        here (the token values do not exist yet); ``launch_booked`` fills
+        live rows from ``seq.last_token`` and parks dead rows. The bucket
+        padding (rows beyond the booked batch, width tails) is written now,
+        exactly as ``_stage_decode`` does for the synchronous path.
+
+        Rotation: the booking lands in pinned buffer ``(pi)%2``; the only
+        upload that can still be pending is the in-flight step's, which
+        reads the OTHER buffer (its replay is in flight, so its HtoD has
+        completed by the ordering of the stream).
+
+        Idempotent per booking: the ``pi`` key marks a booking as staged,
+        so ``_launch_and_book``'s staging of a fresh booking is a no-op for
+        the pre-booked one (already staged during the previous flight).
+        """
+        if booking.get("pi") is not None:
+            return
+        st = self.decode_staging
+        if st is None:
+            return  # cpu/mps: launch_booked builds per-field tensors instead
+        self._stage_pi = 1 - self._stage_pi
+        pi = self._stage_pi
+        booking["pi"] = pi
+        npset = st["pin_sets"][pi]
+        n = booking["n"]
+        w_live = max(len(row) for row in booking["bt_rows"])
+        if w_live > st["ws"]:
+            raise RuntimeError(
+                f"decode staging sized for {st['ws']} table columns "
+                f"(max_model_len {self.config.max_model_len} / block_size "
+                f"{self.block_size} + 1) but a booked sequence's block table "
+                f"is {w_live} blocks; this is a staging-sizing contract breach"
+            )
+        b = _bucket(n, BATCH_BUCKETS)
+        w = _bucket(w_live, WIDTH_BUCKETS)
+        booking["b"] = b
+        booking["w"] = w
+        npset["pos"][:n] = booking["positions"]
+        npset["slot"][:n] = booking["slots"]
+        npset["lens"][:n] = booking["lens"]
+        np_bt = npset["bt"]
+        for i, row in enumerate(booking["bt_rows"]):
+            r = np_bt[i]
+            r[:len(row)] = row
+            r[len(row):w] = -1
+        if n < b:
+            npset["ids"][n:b] = 0
+            npset["pos"][n:b] = 0
+            npset["slot"][n:b] = st["scratch_slot"]
+            npset["lens"][n:b] = 1
+            np_bt[n:b, :w] = st["scratch_block"]
+
+    def launch_booked(self, booking: dict | None) -> dict | None:
+        """Launch a booked decode step; returns the flight record to resolve.
+
+        Live rows take ``ids = seq.last_token`` (the resolve of the previous
+        step appended it — ``len(seq)`` must equal the booked anticipation,
+        which is the pipeline's core invariant and is checked loudly). Rows
+        whose sequence finished or was aborted after booking are parked on
+        the scratch block BEFORE the upload: their booked slots may reference
+        blocks the resolve just deallocated.
+
+        On cuda the sampled tokens go DtoH into the pinned readback buffer
+        and an event is recorded; the next tick synchronizes it. Elsewhere
+        the tokens materialize here (``.tolist()``) and the record carries
+        them directly. Parked rows' samples are computed but discarded.
+        """
+        if booking is None:
+            return None
+        seqs = booking["seqs"]
+        n = booking["n"]
+        rows = [i for i, seq in enumerate(seqs) if seq.status is SequenceStatus.RUNNING]
+        if not rows:
+            return None
+        st = self.decode_staging
+        if st is not None:
+            npset = st["pin_sets"][booking["pi"]]
+            w = booking["w"]
+            for i, seq in enumerate(seqs):
+                if seq.status is not SequenceStatus.RUNNING:
+                    npset["ids"][i] = 0
+                    npset["pos"][i] = 0
+                    npset["slot"][i] = st["scratch_slot"]
+                    npset["lens"][i] = 1
+                    npset["bt"][i, :w] = st["scratch_block"]
+                else:
+                    if len(seq) != booking["lens"][i]:
+                        raise RuntimeError(
+                            f"pipelined launch invariant breached: sequence "
+                            f"{seq.seq_id} has {len(seq)} tokens but the booking "
+                            f"anticipated {booking['lens'][i]}; this is a "
+                            f"scheduler/resolve contract breach"
+                        )
+                    npset["ids"][i] = seq.last_token
+            st["dev"].copy_(st["pins"][booking["pi"]], non_blocking=True)
+            input_ids = st["ids"][:n]
+            positions = st["pos"][:n]
+            set_context(
+                False, slot_mapping=st["slot"][:n], context_lens=st["lens"][:n],
+                block_tables=st["bt"][:n, :w],
+                context_lens_max=max(booking["lens"]),
+            )
+        else:
+            live_seqs = [seqs[i] for i in rows]
+            for i, seq in zip(rows, live_seqs):
+                if len(seq) != booking["lens"][i]:
+                    raise RuntimeError(
+                        f"pipelined launch invariant breached: sequence "
+                        f"{seq.seq_id} has {len(seq)} tokens but the booking "
+                        f"anticipated {booking['lens'][i]}; this is a "
+                        f"scheduler/resolve contract breach"
+                    )
+            w_live = max(len(booking["bt_rows"][i]) for i in rows)
+            input_ids = self._to_device([seqs[i].last_token for i in rows], torch.int64)
+            positions = self._to_device([booking["positions"][i] for i in rows], torch.int64)
+            slot_mapping = self._to_device([booking["slots"][i] for i in rows], torch.int64)
+            context_lens = self._to_device([booking["lens"][i] for i in rows], torch.int64)
+            block_tables = self._to_device(
+                [
+                    booking["bt_rows"][i] + [-1] * (w_live - len(booking["bt_rows"][i]))
+                    for i in rows
+                ],
+                torch.int64,
+            )
+            set_context(
+                False, slot_mapping=slot_mapping, context_lens=context_lens,
+                block_tables=block_tables,
+                context_lens_max=max(booking["lens"][i] for i in rows),
+            )
+        logits = self.run_model(input_ids, positions, False)
+        # The sampler samples one row per logits row: the staged/graph path
+        # returns every booked row (parked rows included, samples discarded),
+        # the eager path only the live rows.
+        temperatures = self.prepare_sample(seqs if st is not None else [seqs[i] for i in rows])
+        with torch.inference_mode():
+            tokens = self.sampler(logits, **temperatures)
+        reset_context()
+        if self.pipeline_out is not None:
+            # Async readback: the DtoH lands in pinned memory; the event
+            # marks its completion. The resolve pairs tokens with ALL booked
+            # rows (parked rows' samples are discarded).
+            self.pipeline_out[:n].copy_(tokens, non_blocking=True)
+            self.pipeline_event.record()
+            return {"seqs": seqs, "n": n, "rows": None, "tokens": None,
+                    "event": self.pipeline_event, "out": self.pipeline_out}
+        return {"seqs": seqs, "n": n, "rows": rows,
+                "tokens": tokens.tolist(), "event": None, "out": None}
 
     # ── forward ─────────────────────────────────────────────────────────────
 

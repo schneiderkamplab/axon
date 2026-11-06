@@ -115,9 +115,26 @@ class BlockManager:
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
 
+    def append_block(self, seq: Sequence):
+        """Allocate one block (refcount 1) and append it to the sequence's table."""
+        seq.block_table.append(self._allocate_block())
+
     def may_append(self, seq: Sequence):
         if len(seq) % self.block_size == 1:
-            seq.block_table.append(self._allocate_block())
+            self.append_block(seq)
+
+    def unappend(self, seq: Sequence):
+        """Roll back one ``append_block`` (pipelined booking rollback).
+
+        The block was allocated by this process and never written: return it
+        to the free list exactly as ``_allocate_block`` left it (hash reset,
+        refcount 1 -> 0).
+        """
+        block_id = seq.block_table.pop()
+        block = self.blocks[block_id]
+        block.ref_count -= 1
+        assert block.ref_count == 0
+        self._deallocate_block(block_id)
 
     def hash_blocks(self, seq: Sequence):
         if not self.enable_prefix_cache:

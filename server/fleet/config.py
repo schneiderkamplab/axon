@@ -92,6 +92,18 @@ class Config:
     # artifacts (bidirectional attention over the prompt region). Set by
     # LLMEngine from the artifact's serving_prefill_masking.
     prefill_causal: bool = True
+    # Pipelined decode scheduler (fleet addition, not in upstream nano-vllm):
+    # the engine keeps one decode step in flight and books the next one while
+    # it runs — the scheduler pre-advances block allocation/positions/slots
+    # before the previous step's sampled tokens exist, and the tokens are
+    # consumed (readback + resolve) while the next step executes. Removes the
+    # per-step .tolist() sync stall and the post-sync scheduler cost from the
+    # critical path. On cuda the readback is async (pinned buffer + event);
+    # other devices materialize tokens at launch and run the same
+    # orchestration synchronously. Scheduling policy is preserved: prefills
+    # still preempt decodes through the head-of-line probe, and pool pressure
+    # defers the booking to the synchronous path (which owns preemption).
+    pipelined_scheduler: bool = False
 
     def __post_init__(self):
         assert self.kvcache_block_size % 256 == 0

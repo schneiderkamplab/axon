@@ -148,7 +148,7 @@ def test_abort_drops_running_and_waiting_sequences_and_frees_blocks() -> None:
     assert seqs == [a, b] and is_prefill
     assert len(scheduler.block_manager.used_block_ids) == 2  # one block per seq
 
-    assert scheduler.abort(a.seq_id) is True
+    assert scheduler.abort(a.seq_id) is not None
     assert list(scheduler.running) == [b]
     assert len(scheduler.block_manager.used_block_ids) == 1  # a's block released
 
@@ -160,9 +160,9 @@ def test_abort_drops_running_and_waiting_sequences_and_frees_blocks() -> None:
     # A waiting sequence aborts before ever being scheduled.
     c = Sequence(list(range(5)), SamplingParams(temperature=1.0, max_tokens=2))
     scheduler.add(c)
-    assert scheduler.abort(c.seq_id) is True
+    assert scheduler.abort(c.seq_id) is not None
     assert list(scheduler.waiting) == []
-    assert scheduler.abort(999) is False
+    assert scheduler.abort(999) is None
     assert not scheduler.is_finished()  # b is still decoding
 
 
@@ -229,3 +229,144 @@ def test_prefixlm_block_manager_never_shares_prefix_blocks() -> None:
     # Both sequences' blocks return to the free pool exactly once (no shared
     # refcounts linger from a would-be prefix hit).
     assert len(scheduler.block_manager.free_block_ids) == 8
+
+
+# ── pipelined scheduling: booking + lagged resolve ─────────────────────────
+
+
+def _running_seq(scheduler: Scheduler, prompt_len: int, max_tokens: int = 8) -> Sequence:
+    """Drive one sequence through prefill so it lands in ``running``."""
+    seq = Sequence(list(range(prompt_len)), SamplingParams(temperature=1.0, max_tokens=max_tokens))
+    scheduler.add(seq)
+    seqs, is_prefill = scheduler.schedule()
+    assert is_prefill
+    scheduler.postprocess(seqs, [900], True)  # completion token appended
+    assert seq in scheduler.running
+    return seq
+
+
+def test_book_next_anticipates_the_resolve_append() -> None:
+    scheduler = Scheduler(make_config())
+    seq = _running_seq(scheduler, prompt_len=10)  # num_tokens = 11 after append
+    booking = scheduler.book_next(pending_append=True)
+    assert booking is not None
+    # The booked step processes the token the in-flight step's resolve will
+    # append: N = 12, position 11, context 12, KV slot 11 of block 0.
+    assert booking["seqs"] == [seq]
+    assert booking["lens"] == [12]
+    assert booking["positions"] == [11]
+    assert booking["slots"] == [seq.block_table[0] * 256 + 11]
+    assert booking["bt_rows"] == [list(seq.block_table)]
+    assert seq.is_prefill is False
+    # No per-step counter was touched: the resolve owns them.
+    assert seq.num_scheduled_tokens == 0
+    assert seq.num_cached_tokens == seq.num_prompt_tokens
+
+
+def test_book_next_without_pending_append_uses_current_length() -> None:
+    scheduler = Scheduler(make_config())
+    seq = _running_seq(scheduler, prompt_len=10)
+    booking = scheduler.book_next(pending_append=False)
+    assert booking is not None
+    # The append already happened (sync fill / retry): N = 11.
+    assert booking["lens"] == [11]
+    assert booking["positions"] == [10]
+    assert booking["slots"] == [seq.block_table[0] * 256 + 10]
+
+
+def test_book_next_allocates_the_block_the_anticipated_kv_write_needs() -> None:
+    scheduler = Scheduler(make_config(num_blocks=4))
+    seq = _running_seq(scheduler, prompt_len=255)  # prompt fills one block; append -> 256 tokens
+    assert len(seq.block_table) == 1
+    booking = scheduler.book_next(pending_append=True)
+    assert booking is not None
+    # N = 257: 257 % 256 == 1 — the anticipated token starts a new block, so
+    # the booking allocated it up front.
+    assert len(seq.block_table) == 2
+    assert booking["lens"] == [257]
+    assert booking["slots"] == [seq.block_table[1] * 256 + 0]
+    # Same booking without the pending append must NOT allocate: N = 256.
+    scheduler.block_manager.unappend(seq)
+    booking = scheduler.book_next(pending_append=False)
+    assert booking is not None
+    assert len(seq.block_table) == 1
+    assert booking["slots"] == [seq.block_table[0] * 256 + 255]
+
+
+def test_book_next_rolls_back_and_defers_under_pool_pressure() -> None:
+    # Two running sequences both crossing into a new block, one free block:
+    # the first booking takes it, the second cannot -> the whole pass rolls
+    # back and defers to the synchronous path (which owns preemption).
+    scheduler = Scheduler(make_config(num_blocks=3))
+    a = _running_seq(scheduler, prompt_len=255)
+    b = _running_seq(scheduler, prompt_len=255)
+    assert len(scheduler.block_manager.free_block_ids) == 1
+    booking = scheduler.book_next(pending_append=True)
+    assert booking is None
+    assert len(a.block_table) == 1 and len(b.block_table) == 1
+    assert len(scheduler.block_manager.free_block_ids) == 1  # rolled back, not leaked
+
+
+def test_book_next_yields_to_an_admissible_prefill() -> None:
+    scheduler = Scheduler(make_config())
+    _running_seq(scheduler, prompt_len=10)
+    waiting = Sequence(list(range(5)), SamplingParams(max_tokens=2))
+    scheduler.add(waiting)
+    # Prefill priority: schedule() would run the waiting prompt, so the
+    # booking declines and the next tick runs the synchronous path.
+    assert scheduler.book_next(pending_append=True) is None
+    # With the head inadmissible (no free blocks for its prompt), the
+    # schedule() policy falls through to decode — so does the booking.
+    scheduler.block_manager.free_block_ids.clear()
+    try:
+        assert scheduler.book_next(pending_append=True) is not None
+    finally:
+        scheduler.block_manager.free_block_ids.extend(
+            b.block_id for b in scheduler.block_manager.blocks if b.ref_count == 0
+        )
+
+
+def test_book_next_caps_at_max_num_seqs() -> None:
+    scheduler = Scheduler(make_config())
+    scheduler.max_num_seqs = 2
+    a = _running_seq(scheduler, prompt_len=1)
+    b = _running_seq(scheduler, prompt_len=2)
+    c = _running_seq(scheduler, prompt_len=3)
+    booking = scheduler.book_next(pending_append=True)
+    assert booking is not None
+    assert booking["seqs"] == [a, b, c][:2]
+    assert booking["n"] == 2
+
+
+def test_resolve_decoded_appends_finishes_and_frees_exactly_once() -> None:
+    scheduler = Scheduler(make_config(eos=7))
+    seq = _running_seq(scheduler, prompt_len=10, max_tokens=2)
+    finished, new_tokens = scheduler.resolve_decoded([seq], [7])  # EOS
+    assert new_tokens == [(seq.seq_id, 7)]
+    assert finished == [(seq.seq_id, [900, 7])]
+    assert seq.is_finished
+    assert seq not in scheduler.running
+    assert len(scheduler.block_manager.free_block_ids) == 16  # blocks released
+    # Resolving the same row again (the next batch still carries it booked)
+    # must not re-append or re-deallocate.
+    finished2, new_tokens2 = scheduler.resolve_decoded([seq], [7])
+    assert finished2 == [] and new_tokens2 == []
+    assert seq.completion_token_ids == [900, 7]
+    assert len(scheduler.block_manager.free_block_ids) == 16
+
+
+def test_abort_with_deferred_dealloc_releases_blocks_at_resolve() -> None:
+    scheduler = Scheduler(make_config())
+    seq = _running_seq(scheduler, prompt_len=10, max_tokens=8)
+    blocks = list(seq.block_table)
+    # The in-flight step is still writing this sequence's KV: abort removes
+    # and finishes it but leaves the blocks allocated.
+    assert scheduler.abort(seq.seq_id, defer_dealloc=True) is seq
+    assert seq.is_finished and seq not in scheduler.running
+    assert seq.block_table == blocks
+    assert len(scheduler.block_manager.used_block_ids) == 1
+    # The resolve (readback event fired) releases them.
+    scheduler.resolve_decoded([seq], [123])  # token discarded
+    assert seq.block_table == []
+    assert len(scheduler.block_manager.used_block_ids) == 0
+    assert scheduler.is_finished()

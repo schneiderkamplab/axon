@@ -62,6 +62,14 @@ class LLMEngine:
         if config.eos == -1 and tokenizer is not None:
             config.eos = getattr(tokenizer, "eos_token_id", -1)
         self.scheduler = Scheduler(config)
+        # Pipelined decode scheduler (config.pipelined_scheduler): one decode
+        # step in flight, the next one booked while it runs. The tick consumes
+        # the booking with the in-flight step's sampled tokens, launches the
+        # booked step, then books the step after it — the booking executes
+        # during the flight, so the launch cadence is device-bound.
+        self.pipelined = config.pipelined_scheduler
+        self._inflight: dict | None = None
+        self._booked: dict | None = None
         atexit.register(self.exit)
 
     def exit(self) -> None:
@@ -77,6 +85,21 @@ class LLMEngine:
         self.scheduler.add(seq)
         return seq
 
+    def abort(self, seq_id: int) -> bool:
+        """Drop a request wherever it lives (engine-thread only).
+
+        With the pipelined scheduler, a sequence inside the in-flight step is
+        still having its KV written by the device when the abort drains, so
+        its deallocation is deferred to that step's resolve (the readback
+        event proves the device is done). Everything else deallocates
+        immediately.
+        """
+        defer = self._inflight is not None and any(
+            seq.seq_id == seq_id for seq in self._inflight["seqs"]
+        )
+        seq = self.scheduler.abort(seq_id, defer_dealloc=defer)
+        return seq is not None
+
     def step_stream(
         self,
     ) -> tuple[list[tuple[int, list[int]]], list[tuple[int, int]], int]:
@@ -88,7 +111,14 @@ class LLMEngine:
         ``postprocess`` (chunked prefill still in flight) produced a sampled
         token that is discarded — they get no pair, matching what the
         scheduler appended.
+
+        With ``pipelined_scheduler`` the tick is lagged: it resolves the
+        previous launch (readback + bookkeeping) and launches the next one,
+        which was pre-booked during the previous flight. The returned events
+        are always the resolved step's, in generation order.
         """
+        if self.pipelined:
+            return self._step_pipelined()
         seqs, is_prefill = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.run(seqs, is_prefill)
@@ -101,6 +131,76 @@ class LLMEngine:
         ]
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, new_tokens, num_tokens
+
+    # ── pipelined tick ──────────────────────────────────────────────────────
+
+    def _step_pipelined(
+        self,
+    ) -> tuple[list[tuple[int, list[int]]], list[tuple[int, int]], int]:
+        inflight = self._inflight
+        if inflight is None:
+            # Pipeline empty: one synchronous step fills it (a prefill, or a
+            # decode after pool pressure deferred the booking). The full
+            # scheduler policy — prefill priority, preemption — runs here.
+            seqs, is_prefill = self.scheduler.schedule()
+            num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+            token_ids = self.model_runner.run(seqs, is_prefill)
+            lengths_before = [len(seq.completion_token_ids) for seq in seqs]
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
+            new_tokens = [
+                (seq.seq_id, seq.completion_token_ids[-1])
+                for seq, before in zip(seqs, lengths_before)
+                if len(seq.completion_token_ids) > before
+            ]
+            outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+            self._launch_and_book(self.scheduler.book_next(pending_append=False))
+            return outputs, new_tokens, num_tokens
+        # Steady state: collect the in-flight step's tokens, resolve them,
+        # launch the booked step, book the step after it.
+        token_ids = self._collect_inflight(inflight)
+        rows = inflight["rows"]
+        seq_rows = inflight["seqs"] if rows is None else [inflight["seqs"][i] for i in rows]
+        outputs, new_tokens = self.scheduler.resolve_decoded(seq_rows, token_ids)
+        booking = self._booked
+        if booking is None:
+            # No booking survived (pool pressure deferred it, or a prefill
+            # was admitted): retry now that the resolve has run — it may
+            # have freed blocks or finished sequences.
+            booking = self.scheduler.book_next(pending_append=False)
+        self._launch_and_book(booking)
+        return outputs, new_tokens, -inflight["n"]
+
+    def _launch_and_book(self, booking: dict | None) -> None:
+        """Stage + launch one booking, then book the step after it.
+
+        The end-of-tick booking happens right after the launch, so its
+        host-side work (block allocation, metadata staging) executes during
+        the flight it just started — that is the pipeline's overlap.
+        """
+        if booking is not None:
+            self.model_runner.stage_booking(booking)
+        self._inflight = self.model_runner.launch_booked(booking)
+        self._booked = None
+        if self._inflight is not None:
+            nxt = self.scheduler.book_next(pending_append=True)
+            if nxt is not None:
+                self.model_runner.stage_booking(nxt)
+            self._booked = nxt
+
+    def _collect_inflight(self, inflight: dict) -> list[int]:
+        """Materialize the in-flight step's sampled tokens (blocking once).
+
+        On cuda this is the pipeline's only wait: the event recorded after
+        the DtoH readback fires when the device has finished the step; the
+        host has spent the interval publishing the previous step, draining
+        commands, and booking/staging the next one. Elsewhere the tokens
+        were materialized at launch.
+        """
+        if inflight["tokens"] is not None:
+            return inflight["tokens"]
+        inflight["event"].synchronize()
+        inflight["tokens"] = inflight["out"][: inflight["n"]].tolist()
+        return inflight["tokens"]
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
         outputs, _, num_tokens = self.step_stream()

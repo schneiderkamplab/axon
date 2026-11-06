@@ -333,6 +333,7 @@ def _fleet_session(
     act_kernel: str | None = None,
     cache_kernel: str | None = None,
     enforce_eager: bool | None = None,
+    pipelined_scheduler: bool | None = None,
     backend_intrinsics: str | None = None,
 ) -> "FleetSession":
     """Build the continuous-batching engine over a serving-profile artifact."""
@@ -384,6 +385,8 @@ def _fleet_session(
         sizing["cache_kernel"] = cache_kernel
     if enforce_eager is not None:
         sizing["enforce_eager"] = enforce_eager
+    if pipelined_scheduler is not None:
+        sizing["pipelined_scheduler"] = pipelined_scheduler
     return FleetSession(
         model, model_config=model_config, tokenizer=tokenizer, device=target_device, **sizing
     )
@@ -436,6 +439,7 @@ def serve(
     act_kernel: str | None = None,
     cache_kernel: str | None = None,
     enforce_eager: bool | None = None,
+    pipelined_scheduler: bool | None = None,
     backend_intrinsics: str | None = None,
     max_batch_size: int | None = None,
     max_batch_wait_ms: int | None = None,
@@ -472,15 +476,16 @@ def serve(
             act_kernel=act_kernel,
             cache_kernel=cache_kernel,
             enforce_eager=enforce_eager,
+            pipelined_scheduler=pipelined_scheduler,
             backend_intrinsics=backend_intrinsics,
         )
     elif engine == "encoder":
-        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or norm_kernel is not None or act_kernel is not None or cache_kernel is not None or enforce_eager is not None or backend_intrinsics is not None:
+        if max_model_len is not None or max_num_seqs is not None or num_kvcache_blocks is not None or pool_memory_fraction is not None or kv_kernel is not None or norm_kernel is not None or act_kernel is not None or cache_kernel is not None or enforce_eager is not None or pipelined_scheduler is not None or backend_intrinsics is not None:
             raise ValueError(
                 "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
                 "--pool-memory-fraction / --kv-kernel / --norm-kernel / "
                 "--act-kernel / --cache-kernel / "
-                "--enforce-eager / "
+                "--enforce-eager / --pipelined-scheduler / "
                 "--intrinsics apply to "
                 "the fleet engine; "
                 "the encoder engine batches plain forwards and has no KV pool"
@@ -503,11 +508,13 @@ def serve(
             max_model_len is not None or max_num_seqs is not None
             or num_kvcache_blocks is not None or pool_memory_fraction is not None
             or kv_kernel is not None or enforce_eager is not None
+            or pipelined_scheduler is not None
         )
         if fleet_only:
             raise ValueError(
                 "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
-                "--pool-memory-fraction / --kv-kernel / --enforce-eager apply to "
+                "--pool-memory-fraction / --kv-kernel / --enforce-eager / "
+                "--pipelined-scheduler apply to "
                 "the fleet engine; the session "
                 "engine keeps a per-request cache and has no pool"
             )
@@ -569,6 +576,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--act-kernel", choices=["torch", "triton"], default=None, help="fleet: kernel for the fused swiglu + MoE-router sites (default torch = eager decomposition; triton = one fused Triton launch per site, cuda + fp16/f32 only)")
     parser.add_argument("--cache-kernel", choices=["torch", "triton"], default=None, help="fleet: K/V store stage for the paged pool (default torch = eager advanced-index put; triton = one fused Triton scatter per layer writing K and V, cuda + fp16/f32 pools + int64 slot mappings only)")
     parser.add_argument("--enforce-eager", action="store_true", help="fleet: disable decode-step CUDA-graph capture (eager decode path)")
+    parser.add_argument("--pipelined-scheduler", action="store_true", help="fleet: pipelined decode scheduling — the engine keeps one decode step in flight and books the next while it runs (async token readback on cuda; removes the per-step sync stall and post-sync scheduler cost from the critical path)")
     parser.add_argument("--intrinsics", default=None, help="fleet: graph backend intrinsics spec for the serving compile (default: codegen2-torch:__torch_paged_attention only; e.g. 'codegen2-torch:*,-__torch_sdpa,__torch_paged_attention' grants the default fused fast paths minus a conflicting one plus the paged kernel; '*' = defaults, '-name' = exclude, names may carry the __torch_ prefix or not)")
     parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
     parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")
@@ -591,7 +599,9 @@ def main(argv: list[str] | None = None) -> None:
         kv_kernel=args.kv_kernel,
         norm_kernel=args.norm_kernel,
         act_kernel=args.act_kernel,
+        cache_kernel=args.cache_kernel,
         enforce_eager=args.enforce_eager or None,
+        pipelined_scheduler=args.pipelined_scheduler or None,
         backend_intrinsics=args.intrinsics,
         max_batch_size=args.max_batch_size,
         max_batch_wait_ms=args.max_batch_wait_ms,
