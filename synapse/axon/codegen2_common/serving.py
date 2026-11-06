@@ -1,17 +1,20 @@
-"""Serving-profile graph transform for codegen2-torch artifacts.
+"""Serving-profile graph transform for codegen2 paged-attention artifacts.
 
-The opt-in ``__torch_paged_attention`` intrinsic (see
-``synapse/axon/graph_ir/optimize.py``) rewrites each cache-threaded
-attention site to a primitive carrying the fresh K/V.  This transform
-completes the serving lowering: it removes the KV-cache threading the
-paged pool replaces, reshapes the artifact contract to the fleet runner's
-``forward(input_ids, positions) -> hidden`` plus ``compute_logits``, and
-threads the layer-loop index into the paged sites so the single emitted
-block module addresses the right pool slice per layer.
+The opt-in paged-attention intrinsics (``__torch_paged_attention`` /
+``__jax_paged_attention``, see ``synapse/axon/graph_ir/optimize.py``)
+rewrite each cache-threaded attention site to a primitive carrying the
+fresh K/V.  This transform completes the serving lowering: it removes the
+KV-cache threading the paged pool replaces, reshapes the artifact contract
+to the fleet runner's ``forward(input_ids, positions) -> hidden`` plus
+``compute_logits``, and threads the layer-loop index into the paged sites
+so the single emitted block module addresses the right pool slice per
+layer.
 
 The result mirrors the nano-vllm artifact shape (https://github.com/
 GeeeekExplorer/nano-vllm, MIT): no decode loop, no cache values in any
-signature, per-site ``PagedAttention`` modules bound by the engine.
+signature, per-site paged-attention code bound to the engine-owned pool
+by the backend's runtime convention (torch: pool views bound into
+modules; jax: pool threaded as an explicit argument).
 
 Builtin surfaces referenced structurally: ``Cache.update``-family calls
 (the paged backing store) and the ``Positions.position_ids``-family calls
@@ -44,7 +47,6 @@ __all__ = ["SERVING_HEAD_META_KEY", "lower_graph_for_serving"]
 
 SERVING_HEAD_META_KEY = "head_module"
 
-_PAGED_ATTENTION_OP = "__torch_paged_attention"
 _POSITION_IDS_BUILTIN_PREFIX = "Positions.position_ids"
 _LAYER_IDX_FORMAL = "layer_idx"
 
@@ -188,12 +190,12 @@ def _repeat_attr_int(node: GraphNode, key: str) -> int:
     return int(value.value)
 
 
-def _paged_block_modules(program: GraphProgram) -> tuple[str, ...]:
+def _paged_block_modules(program: GraphProgram, *, paged_intrinsic: str) -> tuple[str, ...]:
     """Modules containing paged attention sites (the lowered blocks)."""
     return tuple(
         module.name
         for module in program.modules
-        if any(node.op.name == _PAGED_ATTENTION_OP for node in module.nodes)
+        if any(node.op.name == paged_intrinsic for node in module.nodes)
     )
 
 
@@ -214,7 +216,9 @@ def _find_layer_loop(main: GraphModule) -> GraphNode:
     return repeats[0]
 
 
-def _transform_paged_block(module: GraphModule) -> tuple[GraphModule, tuple[int, ...]]:
+def _transform_paged_block(
+    module: GraphModule, *, paged_intrinsic: str
+) -> tuple[GraphModule, tuple[int, ...]]:
     """Strip cache threading from a paged block and append the layer index.
 
     Returns the transformed module plus the positions (indexes into the old
@@ -226,7 +230,7 @@ def _transform_paged_block(module: GraphModule) -> tuple[GraphModule, tuple[int,
     removed_outputs: set[str] = set()
     site_count = 0
     for node in module.nodes:
-        if node.op.name == _PAGED_ATTENTION_OP:
+        if node.op.name == paged_intrinsic:
             site_count += 1
             new_nodes.append(
                 dc_replace(
@@ -518,19 +522,23 @@ def _value_ref_type_in_module(module: GraphModule, name: str) -> Any:
     raise ValueError(f"value {name!r} not found in module {module.name!r}")
 
 
-def lower_graph_for_serving(program: GraphProgram) -> tuple[GraphProgram, dict[str, Any]]:
+def lower_graph_for_serving(
+    program: GraphProgram, *, paged_intrinsic: str = "__torch_paged_attention"
+) -> tuple[GraphProgram, dict[str, Any]]:
     """Lower an optimized graph to the serving-profile artifact shape.
 
-    Returns the transformed program plus metadata; ``head_module`` names the
-    module the emitter turns into ``compute_logits``.
+    ``paged_intrinsic`` names the backend's opt-in paged-attention primitive
+    the optimizer rewrote the attention sites to. Returns the transformed
+    program plus metadata; ``head_module`` names the module the emitter turns
+    into ``compute_logits``.
     """
     modules_by_name = {module.name: module for module in program.modules}
     main = modules_by_name[program.main_module]
 
-    block_names = set(_paged_block_modules(program))
+    block_names = set(_paged_block_modules(program, paged_intrinsic=paged_intrinsic))
     if not block_names:
         raise ValueError(
-            "serving profile requires the __torch_paged_attention intrinsic: no paged "
+            f"serving profile requires the {paged_intrinsic} intrinsic: no paged "
             "attention sites were found; the pairing is enforced by the loader"
         )
     repeat = _find_layer_loop(main)
@@ -547,7 +555,9 @@ def lower_graph_for_serving(program: GraphProgram) -> tuple[GraphProgram, dict[s
     for name in block_names:
         block = modules_by_name[name]
         block_old_formal_names[name] = tuple(formal.name for formal in block.inputs)
-        new_blocks[name], block_kept_output_positions[name] = _transform_paged_block(block)
+        new_blocks[name], block_kept_output_positions[name] = _transform_paged_block(
+            block, paged_intrinsic=paged_intrinsic
+        )
         block_new_formal_names[name] = tuple(formal.name for formal in new_blocks[name].inputs)
 
     # 2. Loop step: drop the cache plumbing, thread the loop index.
@@ -639,7 +649,7 @@ def lower_graph_for_serving(program: GraphProgram) -> tuple[GraphProgram, dict[s
             1
             for module in new_program.modules
             for node in module.nodes
-            if node.op.name == _PAGED_ATTENTION_OP
+            if node.op.name == paged_intrinsic
         ),
     }
     return new_program, meta

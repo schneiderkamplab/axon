@@ -145,6 +145,7 @@ _MLX_BACKEND_INTRINSICS = frozenset(
 )
 _JAX_BACKEND_INTRINSICS = frozenset(
     {
+        "__jax_paged_attention",
         "__jax_sdpa",
         "__jax_rope",
         "__jax_expert_packed_swiglu_ffn",
@@ -241,7 +242,21 @@ def _normalize_backend_intrinsic_name(name: str, *, target: str) -> str:
     return token
 
 
-_OPT_IN_ONLY_BACKEND_INTRINSICS = frozenset({"__torch_paged_attention"})
+_OPT_IN_ONLY_BACKEND_INTRINSICS = frozenset(
+    {
+        "__jax_paged_attention",
+        "__torch_paged_attention",
+    }
+)
+
+# The paged-attention intrinsic per backend target. Each replaces every
+# cache-threaded attention site with the backend's paged runtime and is
+# opt-in-only (it changes the artifact contract; see
+# ``_default_backend_intrinsics``).
+_PAGED_ATTENTION_INTRINSIC_BY_TARGET = {
+    "codegen2-torch": "__torch_paged_attention",
+    "codegen2-jax": "__jax_paged_attention",
+}
 
 
 def _default_backend_intrinsics(target: str) -> frozenset[str]:
@@ -8051,9 +8066,10 @@ def _trace_fresh_kv_for_paged_attention(
     return k_node, k_node.inputs[1], k_node.inputs[2]
 
 
-def _maybe_rewrite_node_to_torch_paged_attention(
+def _maybe_rewrite_node_to_paged_attention(
     node: GraphNode,
     *,
+    intrinsic: str,
     module: GraphModule,
     modules_by_name: Mapping[str, GraphModule],
     provenance,
@@ -8061,12 +8077,12 @@ def _maybe_rewrite_node_to_torch_paged_attention(
 ) -> GraphNode | None:
     """Rewrite one cache-threaded attention site to the paged primitive.
 
-    Opt-in intrinsic ``__torch_paged_attention``: sites whose SDPA provenance
-    is backed by the static KV-cache update lower to a primitive carrying the
-    fresh K/V; the engine-owned pool replaces the threaded cache values.  A
-    detected attention site that cannot be traced to the cache update is an
-    error under this intrinsic — the paged profile requires every attention
-    site to be cache-threaded (no silent fallback).
+    Opt-in intrinsic (``__torch_paged_attention`` / ``__jax_paged_attention``):
+    sites whose SDPA provenance is backed by the static KV-cache update lower
+    to a primitive carrying the fresh K/V; the engine-owned pool replaces the
+    threaded cache values.  A detected attention site that cannot be traced to
+    the cache update is an error under this intrinsic — the paged profile
+    requires every attention site to be cache-threaded (no silent fallback).
     """
     if len(node.outputs) != 1 or node.attrs or node.op.name not in modules_by_name:
         return None
@@ -8099,32 +8115,36 @@ def _maybe_rewrite_node_to_torch_paged_attention(
             continue
         if not fact.default_scale or fact.scale is not None:
             raise ValueError(
-                f"__torch_paged_attention requires the default attention scale; "
+                f"{intrinsic} requires the default attention scale; "
                 f"module {module.name!r} site {node.id!r} uses a custom scale"
             )
         traced = _trace_fresh_kv_for_paged_attention(k, v, nodes_by_output=nodes_by_output)
         if traced is None:
             raise ValueError(
-                f"__torch_paged_attention could not trace K/V of module {module.name!r} "
+                f"{intrinsic} could not trace K/V of module {module.name!r} "
                 f"site {node.id!r} to a cache update; the paged profile requires "
                 "every attention site to be backed by the static KV cache"
             )
         _update_node, fresh_k, fresh_v = traced
         return replace(
             node,
-            op=GraphOp("__torch_paged_attention"),
+            op=GraphOp(intrinsic),
             inputs=(q, fresh_k, fresh_v),
             attrs={},
         )
     return None
 
 
-def _check_conflicting_torch_intrinsics(enabled_intrinsics: frozenset[str]) -> None:
+def _check_conflicting_paged_intrinsics(
+    intrinsic: str, enabled_intrinsics: frozenset[str]
+) -> None:
     """Reject intrinsic combinations that cannot compose (no silent precedence)."""
-    if "__torch_paged_attention" in enabled_intrinsics and "__torch_sdpa" in enabled_intrinsics:
+    backend = intrinsic.removeprefix("__").removesuffix("_paged_attention")
+    sdpa = f"__{backend}_sdpa"
+    if intrinsic in enabled_intrinsics and sdpa in enabled_intrinsics:
         raise ValueError(
-            "conflicting backend intrinsics: __torch_paged_attention replaces the "
-            "attention site with the paged runtime and cannot compose with __torch_sdpa"
+            f"conflicting backend intrinsics: {intrinsic} replaces the "
+            f"attention site with the paged runtime and cannot compose with {sdpa}"
         )
 
 
@@ -8217,7 +8237,7 @@ def _scan_paged_prefill_masking(
     return next(iter(modes)), error
 
 
-def _rewrite_torch_paged_attention_intrinsics(graph: GraphProgram) -> GraphProgram:
+def _rewrite_paged_attention_intrinsics(graph: GraphProgram, *, intrinsic: str) -> GraphProgram:
     provenance = infer_graph_provenance(graph)
     modules_by_name = {module.name: module for module in graph.modules}
     masking_mode, masking_error = _scan_paged_prefill_masking(graph, modules_by_name)
@@ -8229,8 +8249,9 @@ def _rewrite_torch_paged_attention_intrinsics(graph: GraphProgram) -> GraphProgr
         }
         new_nodes: list[GraphNode] = []
         for node in module.nodes:
-            rewritten = _maybe_rewrite_node_to_torch_paged_attention(
+            rewritten = _maybe_rewrite_node_to_paged_attention(
                 node,
+                intrinsic=intrinsic,
                 module=module,
                 modules_by_name=modules_by_name,
                 provenance=provenance,
@@ -17486,17 +17507,18 @@ def optimize_graph_program(
             _validate_optimizer_graph(candidate, phase="neutral_fused_qk_norm_rope")
             current = candidate
         backend_start = time.perf_counter() if debug_timings else 0.0
-        if backend_intrinsic_target == "codegen2-torch":
-            _check_conflicting_torch_intrinsics(enabled_backend_intrinsics)
+        paged_intrinsic = _PAGED_ATTENTION_INTRINSIC_BY_TARGET.get(backend_intrinsic_target)
+        if paged_intrinsic is not None:
+            _check_conflicting_paged_intrinsics(paged_intrinsic, enabled_backend_intrinsics)
             candidate = (
-                _rewrite_torch_paged_attention_intrinsics(current)
-                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_paged_attention")
+                _rewrite_paged_attention_intrinsics(current, intrinsic=paged_intrinsic)
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, paged_intrinsic)
                 else current
             )
             if candidate != current:
                 candidate = _alpha_rename_shadowed_type_dims(candidate)
                 candidate = _sanitize_graph_constraints(candidate)
-                _validate_optimizer_graph(candidate, phase="torch_paged_attention_intrinsics")
+                _validate_optimizer_graph(candidate, phase="paged_attention_intrinsics")
                 current = candidate
             candidate = (
                 _rewrite_torch_rope_intrinsics(current, enabled_intrinsics=enabled_backend_intrinsics)

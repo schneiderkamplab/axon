@@ -66,7 +66,7 @@ from ..graph_ir.effects import (
 )
 from ..graph_ir.ownership import infer_graph_ownership
 from ..graph_ir.substitute import substitute_graph_node_dims, substitute_graph_operand_dims
-from .serving import SERVING_HEAD_META_KEY, lower_graph_for_serving
+from ..codegen2_common.serving import SERVING_HEAD_META_KEY, lower_graph_for_serving
 
 
 def _graph_path_payload(path: GraphPath) -> dict[str, Any]:
@@ -3347,6 +3347,15 @@ def _value_ident(value: GraphValueRef) -> str:
 
 
 class _DirectTorchEmitter:
+    """Base emitter shared by the torch and jax backends.
+
+    ``PAGED_INTRINSIC_OP`` names the backend's opt-in paged-attention
+    intrinsic; site scanning, attr lookup, and (in subclasses that thread the
+    pool as a value) the paged-state emission key off it.
+    """
+
+    PAGED_INTRINSIC_OP = "__torch_paged_attention"
+
     def __init__(
         self,
         *,
@@ -3395,6 +3404,18 @@ class _DirectTorchEmitter:
             self._scan_paged_attention_sites()
         )
         self.paged_prefill_masking = self._resolve_paged_prefill_masking()
+        self._paged_state_modules = self._paged_state_threading_modules()
+
+    def _paged_state_threading_modules(self) -> set[str]:
+        """Modules that must thread the emitter-level paged state.
+
+        Torch binds the pool into module attributes, so no module needs the
+        state threaded (empty set). Backends whose paged runtime takes the
+        pool as a value (jax, functional) override the paged-state hooks: the
+        modules on a path from ``main`` to a paged site receive an extra
+        ``__paged_state`` formal and return the rebound state.
+        """
+        return set()
 
     def _resolve_paged_prefill_masking(self) -> str | None:
         """Prefill masking mode from the rewrite phase; required with paged sites.
@@ -3459,11 +3480,11 @@ class _DirectTorchEmitter:
         attr_by_geometry: dict[tuple[str, str, str], str] = {}
         for module in self.program.modules:
             for node in module.nodes:
-                if node.op.name != "__torch_paged_attention":
+                if node.op.name != self.PAGED_INTRINSIC_OP:
                     continue
                 if len(node.inputs) != 4:
                     raise ValueError(
-                        "__torch_paged_attention expects q, k, v, layer_idx; got "
+                        f"{self.PAGED_INTRINSIC_OP} expects q, k, v, layer_idx; got "
                         f"{len(node.inputs)} inputs in module {module.name!r}"
                     )
                 q_type = node.inputs[0].type_expr
@@ -3472,7 +3493,7 @@ class _DirectTorchEmitter:
                 k_dims = getattr(k_type, "dims", None)
                 if q_dims is None or k_dims is None or len(q_dims) != 4 or len(k_dims) != 4:
                     raise ValueError(
-                        f"__torch_paged_attention site in module {module.name!r} needs "
+                        f"{self.PAGED_INTRINSIC_OP} site in module {module.name!r} needs "
                         "rank-4 head-split q/k types with dim tokens"
                     )
                 geometry = (
@@ -3516,7 +3537,7 @@ class _DirectTorchEmitter:
         q_dims = getattr(node.inputs[0].type_expr, "dims", None)
         k_dims = getattr(node.inputs[1].type_expr, "dims", None)
         if q_dims is None or k_dims is None or len(q_dims) != 4 or len(k_dims) != 4:
-            raise ValueError("__torch_paged_attention node lacks rank-4 head-split q/k types")
+            raise ValueError(f"{self.PAGED_INTRINSIC_OP} node lacks rank-4 head-split q/k types")
         geometry = (
             self._paged_dim_expr(q_dims[1]),
             self._paged_dim_expr(k_dims[1]),
@@ -4654,11 +4675,15 @@ class _DirectTorchEmitter:
             params = ", " + params
         method_name = self.method_names[module.name]
         arg_names = ", ".join(_py_ident(value.name) for value in module.inputs)
+        threads_state = module.name in self._paged_state_modules
+        if threads_state:
+            params = (params + ", " if params else "") + "__paged_state=None"
         body_name = method_name
         if self.profile:
             impl_name = f"{method_name}__impl"
+            profile_arg_names = arg_names + (", __paged_state" if threads_state else "")
             add(lines, 4, f"def {method_name}(self{params}):")
-            call_args = f", {arg_names}" if arg_names else ""
+            call_args = f", {profile_arg_names}" if profile_arg_names else ""
             add(lines, 8, f"return self._profile_call({('module:' + module.name)!r}, self.{impl_name}{call_args})")
             add(lines, 4, "")
             body_name = impl_name
@@ -4725,8 +4750,14 @@ class _DirectTorchEmitter:
         finally:
             self._emitted_defs_stack.pop()
             self._emitted_aliases_stack.pop()
-        outs = ", ".join(self._operand_expr(item, local=local, symbols_dict="self._symbols") for item in module.outputs)
-        if len(module.outputs) == 1:
+        out_exprs = [
+            self._operand_expr(item, local=local, symbols_dict="self._symbols")
+            for item in module.outputs
+        ]
+        if threads_state:
+            out_exprs.append("__paged_state")
+        outs = ", ".join(out_exprs)
+        if len(out_exprs) == 1:
             add(lines, 8, f"return ({outs},)")
         else:
             add(lines, 8, f"return ({outs})")
@@ -4992,6 +5023,8 @@ class _DirectTorchEmitter:
     def _emit_node(self, lines: list[str], node: Any, *, module_name: str, indent: int, local: set[str], symbols_dict: str) -> None:
         add = self._add
         op = node.op.name
+        targets = tuple(_value_ident(value) for value in node.outputs)
+        target_names = tuple(value.name for value in node.outputs)
         if op == "core.repeat":
             self._emit_repeat_node(
                 lines,
@@ -5002,8 +5035,34 @@ class _DirectTorchEmitter:
                 symbols_dict=symbols_dict,
             )
             return
-        targets = tuple(_value_ident(value) for value in node.outputs)
-        target_names = tuple(value.name for value in node.outputs)
+        if op == self.PAGED_INTRINSIC_OP:
+            # The paged primitive is a statement, not an expression: it
+            # consumes the threaded engine state (pool + paged metadata) and
+            # returns (attended, rebound_state).
+            if len(node.outputs) != 1:
+                raise ValueError(f"{op} site must have exactly one output")
+            args = [self._operand_expr(x, local=local, symbols_dict=symbols_dict) for x in node.inputs]
+            attr = self._paged_attention_attr(node)
+            add(
+                lines,
+                indent,
+                f"({targets[0]}, __paged_state) = self.{attr}({', '.join([*args, '__paged_state'])})",
+            )
+            return
+        if (
+            node.op.name in self._paged_state_modules
+            and self.method_names.get(node.op.name) is not None
+        ):
+            # State-threaded module call (the callee appends the rebound
+            # __paged_state to its outputs).
+            args = [self._operand_expr(x, local=local, symbols_dict=symbols_dict) for x in node.inputs]
+            out_targets = [*targets, "__paged_state"]
+            add(
+                lines,
+                indent,
+                f"{', '.join(out_targets)} = self.{self.method_names[node.op.name]}({', '.join([*args, '__paged_state'])})",
+            )
+            return
         if (
             self._emit_direct_module_call_node(
                 lines,
@@ -5216,6 +5275,10 @@ class _DirectTorchEmitter:
         if len(callee_module.nodes) != 1:
             return False
         inner_node = callee_module.nodes[0]
+        if inner_node.op.name == self.PAGED_INTRINSIC_OP:
+            # The paged site emits as a state-threaded statement; inline the
+            # whole callee body instead of forwarding its expression.
+            return False
         if len(callee_module.outputs) != len(inner_node.outputs) or len(node.outputs) != len(inner_node.outputs):
             return False
         for module_output, inner_output in zip(callee_module.outputs, inner_node.outputs, strict=True):
@@ -6217,6 +6280,11 @@ class _DirectTorchEmitter:
         if op in self.method_names:
             if op in self.global_symbol_names and not node.inputs and not node.attrs:
                 return f"{symbols_dict}[{op!r}]"
+            if op in self._paged_state_modules and self.method_names.get(op) is not None:
+                raise ValueError(
+                    f"module {op!r} threads the paged state and cannot be called in "
+                    "operand position; the paged-state call must be a statement"
+                )
             args = [self._operand_expr(x, local=local, symbols_dict=symbols_dict) for x in node.inputs]
             args.extend(f"{key}={self._operand_expr(value, local=local, symbols_dict=symbols_dict)}" for key, value in node.attrs.items())
             call = f"self.{self.method_names[op]}({', '.join(args)})"
