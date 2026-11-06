@@ -34,6 +34,7 @@ from synapse.axon.ast import (
     render_axon_file,
 )
 from synapse.axon.codegen2_torch import Codegen2GraphModel, emit_model_code_from_graph_ir
+from synapse.axon.codegen2_torch.core import _materialize_packed_parameters
 from synapse.axon.codegen2_tinygrad import (
     emit_model_code_from_graph_ir as emit_tinygrad_model_code_from_graph_ir,
     tinygrad_op_table_markdown,
@@ -6241,6 +6242,297 @@ def test_graph_optimizer_rewrites_dense_gate_up_linear_pair_for_torch() -> None:
         if str(key).startswith("__packed.linear_pack.")
     ]
     assert len(fused_keys) == 1
+
+
+def _nn_linear_spelling_node(
+    node_id: str,
+    base: GraphPath,
+    x: GraphValueRef,
+    dim: int,
+    output: GraphValue,
+    *,
+    explicit: bool = False,
+    bias: bool = False,
+) -> GraphNode:
+    """Build an ``NN.linear``-spelled linear node.
+
+    Mirrors what the lowering produces for ``NN.linear`` calls: the callee
+    spelling with defaulted middle literals (bias/transpose/expert) elided
+    unless ``explicit`` requests the fully elaborated eight-operand form.
+    """
+    weight_path = GraphPath(True, (*base.parts, "weight"))
+    bias_path = GraphPath(True, (*base.parts, "bias"))
+    inputs: list[GraphOperand] = [base, x, GraphLiteral(dim, TypeDim())]
+    if explicit:
+        inputs.append(GraphLiteral(bias, TypeBool()))
+        inputs.append(GraphLiteral(False, TypeBool()))
+        inputs.append(GraphLiteral(None, TypeNull()))
+    inputs.append(weight_path)
+    inputs.append(bias_path)
+    return GraphNode(
+        id=node_id,
+        op=GraphOp("NN.linear"),
+        inputs=tuple(inputs),
+        attrs={},
+        outputs=(output,),
+        source_module="main",
+        type_expr=output.type_expr,
+        dims=output.dims,
+    )
+
+
+def test_graph_optimizer_rewrites_dense_gate_up_pair_for_nn_linear_spelling() -> None:
+    x_type = _tensor("B", "S", "D")
+    out_type = _tensor("B", "S", 5)
+    x_ref = GraphValueRef("x", x_type, dims=x_type.dims)
+    gate_out = GraphValue("gate", out_type, dims=out_type.dims)
+    up_out = GraphValue("up", out_type, dims=out_type.dims)
+    graph = GraphProgram(
+        modules=(
+            GraphModule(
+                name="main",
+                inputs=(GraphValue("x", x_type, dims=x_type.dims),),
+                outputs=(
+                    GraphValueRef("gate", out_type, dims=out_type.dims),
+                    GraphValueRef("up", out_type, dims=out_type.dims),
+                ),
+                output_names=("gate", "up"),
+                nodes=(
+                    _nn_linear_spelling_node("main:1", GraphPath(True, ("gate_proj",)), x_ref, 5, gate_out),
+                    _nn_linear_spelling_node("main:2", GraphPath(True, ("up_proj",)), x_ref, 5, up_out),
+                ),
+                return_type_expr=TypeTuple((out_type, out_type)),
+            ),
+        ),
+        main_module="main",
+        pragmas={"main": "main"},
+    )
+
+    optimized = optimize_graph_program(
+        graph,
+        config=GraphOptimizeConfig(
+            backend_intrinsics="codegen2-torch",
+            common_subexpression_elimination=False,
+        ),
+    )
+    main = next(module for module in optimized.modules if module.name == "main")
+    assert [node.op.name for node in main.nodes] == ["_linear", "_split"]
+    assert len(optimized.packed_parameters) == 1
+
+    code = emit_model_code_from_graph_ir(optimized)
+    namespace: dict[str, object] = {}
+    exec(code, namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    gate_weight = torch.arange(5 * 3, dtype=torch.float32).reshape(5, 3) / 11.0
+    up_weight = torch.arange(5 * 3, dtype=torch.float32).reshape(5, 3) / 7.0
+    model = model_cls.from_state_dict(
+        {
+            "gate_proj.weight": gate_weight,
+            "up_proj.weight": up_weight,
+        }
+    )
+    x = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3) / 5.0
+    actual = model.forward(x=x)
+
+    assert torch.allclose(actual["gate"], torch.nn.functional.linear(x, gate_weight))
+    assert torch.allclose(actual["up"], torch.nn.functional.linear(x, up_weight))
+    assert "gate_proj.weight" not in model.state_dict_tensors
+    assert "up_proj.weight" not in model.state_dict_tensors
+    fused_keys = [
+        key for key in model.state_dict_tensors
+        if str(key).startswith("__packed.linear_pack.")
+    ]
+    assert len(fused_keys) == 1
+
+
+def test_graph_optimizer_rewrites_non_adjacent_nn_linear_qkv_pack() -> None:
+    x_type = _tensor("B", "S", 3)
+    q_type = _tensor("B", "S", 5)
+    k_type = _tensor("B", "S", 2)
+    v_type = _tensor("B", "S", 2)
+    x_ref = GraphValueRef("x", x_type, dims=x_type.dims)
+    graph = GraphProgram(
+        modules=(
+            GraphModule(
+                name="main",
+                inputs=(GraphValue("x", x_type, dims=x_type.dims),),
+                outputs=(
+                    GraphValueRef("q", q_type, dims=q_type.dims),
+                    GraphValueRef("k", k_type, dims=k_type.dims),
+                    GraphValueRef("v", v_type, dims=v_type.dims),
+                ),
+                output_names=("q", "k", "v"),
+                nodes=(
+                    _nn_linear_spelling_node(
+                        "main:1", GraphPath(True, ("q_proj",)), x_ref, 5,
+                        GraphValue("q", q_type, dims=q_type.dims),
+                    ),
+                    GraphNode(
+                        id="main:between",
+                        op=GraphOp("core.alias"),
+                        inputs=(GraphValueRef("q", q_type, dims=q_type.dims),),
+                        attrs={},
+                        outputs=(GraphValue("q_alias", q_type, dims=q_type.dims),),
+                        source_module="main",
+                        type_expr=q_type,
+                        dims=q_type.dims,
+                    ),
+                    _nn_linear_spelling_node(
+                        "main:2", GraphPath(True, ("k_proj",)), x_ref, 2,
+                        GraphValue("k", k_type, dims=k_type.dims),
+                    ),
+                    _nn_linear_spelling_node(
+                        "main:3", GraphPath(True, ("v_proj",)), x_ref, 2,
+                        GraphValue("v", v_type, dims=v_type.dims),
+                    ),
+                ),
+                return_type_expr=TypeTuple((q_type, k_type, v_type)),
+            ),
+        ),
+        main_module="main",
+        pragmas={"main": "main"},
+    )
+
+    optimized = optimize_graph_program(graph, config=GraphOptimizeConfig())
+    main = next(module for module in optimized.modules if module.name == "main")
+    assert [node.op.name for node in main.nodes[:2]] == ["_linear", "_split"]
+    assert len(optimized.packed_parameters) == 1
+
+    code = emit_model_code_from_graph_ir(optimized)
+    namespace: dict[str, object] = {}
+    exec(code, namespace)
+    model_cls = namespace["GeneratedAxonModel"]
+    q_weight = torch.arange(5 * 3, dtype=torch.float32).reshape(5, 3) / 11.0
+    k_weight = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3) / 7.0
+    v_weight = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3) / 5.0
+    model = model_cls.from_state_dict(
+        {
+            "q_proj.weight": q_weight,
+            "k_proj.weight": k_weight,
+            "v_proj.weight": v_weight,
+        }
+    )
+    x = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3) / 5.0
+    actual = model.forward(x=x)
+
+    assert torch.allclose(actual["q"], torch.nn.functional.linear(x, q_weight))
+    assert torch.allclose(actual["k"], torch.nn.functional.linear(x, k_weight))
+    assert torch.allclose(actual["v"], torch.nn.functional.linear(x, v_weight))
+    assert "q_proj.weight" not in model.state_dict_tensors
+    assert "k_proj.weight" not in model.state_dict_tensors
+    assert "v_proj.weight" not in model.state_dict_tensors
+
+
+def test_graph_optimizer_skips_partially_elided_nn_linear_spelling() -> None:
+    """A six-operand ``NN.linear`` (one middle literal elided) is not
+    interpreted: the packing passes skip it rather than guess the elision
+    order, so the pair must survive unchanged with no packed parameters."""
+    x_type = _tensor("B", "S", "D")
+    out_type = _tensor("B", "S", 5)
+    x_ref = GraphValueRef("x", x_type, dims=x_type.dims)
+    gate_out = GraphValue("gate", out_type, dims=out_type.dims)
+    up_out = GraphValue("up", out_type, dims=out_type.dims)
+
+    def partially_elided(node_id: str, base: GraphPath, output: GraphValue) -> GraphNode:
+        return GraphNode(
+            id=node_id,
+            op=GraphOp("NN.linear"),
+            inputs=(
+                base,
+                x_ref,
+                GraphLiteral(5, TypeDim()),
+                GraphLiteral(False, TypeBool()),
+                GraphPath(True, (*base.parts, "weight")),
+                GraphPath(True, (*base.parts, "bias")),
+            ),
+            attrs={},
+            outputs=(output,),
+            source_module="main",
+            type_expr=output.type_expr,
+            dims=output.dims,
+        )
+
+    graph = GraphProgram(
+        modules=(
+            GraphModule(
+                name="main",
+                inputs=(GraphValue("x", x_type, dims=x_type.dims),),
+                outputs=(
+                    GraphValueRef("gate", out_type, dims=out_type.dims),
+                    GraphValueRef("up", out_type, dims=out_type.dims),
+                ),
+                output_names=("gate", "up"),
+                nodes=(
+                    partially_elided("main:1", GraphPath(True, ("gate_proj",)), gate_out),
+                    partially_elided("main:2", GraphPath(True, ("up_proj",)), up_out),
+                ),
+                return_type_expr=TypeTuple((out_type, out_type)),
+            ),
+        ),
+        main_module="main",
+        pragmas={"main": "main"},
+    )
+
+    optimized = optimize_graph_program(
+        graph,
+        config=GraphOptimizeConfig(
+            backend_intrinsics="codegen2-torch",
+            common_subexpression_elimination=False,
+        ),
+    )
+    main = next(module for module in optimized.modules if module.name == "main")
+    assert [node.op.name for node in main.nodes] == ["NN.linear", "NN.linear"]
+    assert len(optimized.packed_parameters) == 0
+
+
+def test_packed_parameter_materialization_resolves_scoped_templates() -> None:
+    """Packed-parameter specs carry ``{__scope}`` templates whose values span
+    several dot-separated segments (``model.layers.0``); materialization must
+    match such keys and pack one tensor per scope instance."""
+    state = {
+        f"model.layers.{layer}.self_attn.{name}_proj.weight": torch.arange(
+            (4 if name == "q" else 2) * 3, dtype=torch.float32
+        ).reshape((4 if name == "q" else 2), 3)
+        + 100 * layer
+        for layer in (0, 1)
+        for name in ("q", "k", "v")
+    }
+    expected = {
+        layer: torch.cat(
+            [state[f"model.layers.{layer}.self_attn.{name}_proj.weight"] for name in ("q", "k", "v")],
+            dim=0,
+        )
+        for layer in (0, 1)
+    }
+    specs = (
+        {
+            "output": (
+                "__packed.linear_pack.block.p1.{__scope}.self_attn.q_proj"
+                ".p2.{__scope}.self_attn.k_proj.p3.{__scope}.self_attn.v_proj.weight"
+            ),
+            "inputs": (
+                "{__scope}.self_attn.q_proj.weight",
+                "{__scope}.self_attn.k_proj.weight",
+                "{__scope}.self_attn.v_proj.weight",
+            ),
+            "dim": -2,
+            "mode": "cat",
+            "remove_inputs": True,
+        },
+    )
+    _materialize_packed_parameters(state, specs)
+
+    for layer in (0, 1):
+        scope = f"model.layers.{layer}"
+        output_key = (
+            f"__packed.linear_pack.block.p1.{scope}.self_attn.q_proj"
+            f".p2.{scope}.self_attn.k_proj.p3.{scope}.self_attn.v_proj.weight"
+        )
+        packed = state[output_key]
+        assert packed.shape == (8, 3)
+        assert torch.equal(packed, expected[layer])
+        for name in ("q", "k", "v"):
+            assert f"{scope}.self_attn.{name}_proj.weight" not in state
 
 
 def test_graph_optimizer_rewrites_non_adjacent_qkv_linear_pack_with_provenance_safety() -> None:

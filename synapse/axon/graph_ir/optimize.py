@@ -1146,20 +1146,74 @@ def _module_provenance_to_operand_map(
     return provenance_to_operand
 
 
+_LINEAR_PRIMITIVE_OP_NAMES = frozenset({"_linear", "NN.linear"})
+
+
+def _linear_node_fields(
+    node: GraphNode,
+) -> (
+    tuple[
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+        GraphOperand,
+    ]
+    | None
+):
+    """Normalize a linear primitive node to the canonical eight-operand view.
+
+    The lowering keeps the callee spelling (``NN.linear``) and the optimizer
+    elides defaulted middle literals, so the same primitive reaches the
+    optimization passes either fully explicit — ``(base, x, dim, bias,
+    transpose, expert, weight_path, bias_path)`` — or as the all-default
+    five-operand spelling ``(base, x, dim, weight_path, bias_path)``
+    (bias/transpose/expert per the ``NN.linear`` wrapper defaults). The
+    linear-packing matchers read nodes through this view so both spellings
+    pack identically; without it the passes only ever matched the fully
+    explicit spelling and were a no-op on every real model.
+
+    Returns the canonical operand tuple, or ``None`` for other ops, other
+    arities (partially elided spellings are not interpreted — the packing
+    passes skip them rather than guess the elision order).
+    """
+    if node.op.name not in _LINEAR_PRIMITIVE_OP_NAMES:
+        return None
+    inputs = node.inputs
+    if len(inputs) == 8:
+        return tuple(inputs[:8])
+    if node.op.name == "_linear" or len(inputs) != 5:
+        return None
+    base, x, dim, weight_path, bias_path = inputs
+    return (
+        base,
+        x,
+        dim,
+        GraphLiteral(value=False, type_expr=TypeBool()),
+        GraphLiteral(value=False, type_expr=TypeBool()),
+        GraphLiteral(value=None, type_expr=TypeNull()),
+        weight_path,
+        bias_path,
+    )
+
+
 def _linear_pair_is_dense_gate_up_candidate(
     first: GraphNode,
     second: GraphNode,
     *,
     parameter_path_counts: Mapping[str, int],
 ) -> tuple[GraphOperand, ...] | None:
-    if first.op.name != "_linear" or second.op.name != "_linear":
-        return None
     if len(first.outputs) != 1 or len(second.outputs) != 1:
         return None
-    if len(first.inputs) < 8 or len(second.inputs) < 8:
+    first_fields = _linear_node_fields(first)
+    second_fields = _linear_node_fields(second)
+    if first_fields is None or second_fields is None:
         return None
-    first_path, first_x, first_dim, first_bias, first_transpose, first_expert, first_weight_path, first_bias_path = first.inputs[:8]
-    second_path, second_x, second_dim, second_bias, second_transpose, second_expert, second_weight_path, second_bias_path = second.inputs[:8]
+    first_path, first_x, _first_dim, first_bias, first_transpose, first_expert, first_weight_path, first_bias_path = first_fields
+    second_path, second_x, _second_dim, second_bias, second_transpose, second_expert, second_weight_path, second_bias_path = second_fields
     if first_x != second_x:
         return None
     if not (
@@ -1196,7 +1250,6 @@ def _linear_pair_is_dense_gate_up_candidate(
         return None
     if parameter_path_counts.get(_graph_path_key(up_weight_path), 0) != 1:
         return None
-    del first_dim, second_dim
     return (
         first_x,
         gate_weight_path,
@@ -1299,9 +1352,12 @@ def _linear_pack_candidate(
     parameter_path_counts: Mapping[str, int],
 ) -> tuple[tuple[int, ...], tuple[GraphOperand, GraphOperand, GraphOperand, GraphLiteral | None, tuple[GraphValue, ...], tuple[GraphPath, ...], tuple[GraphPath, ...] | None]] | None:
     first = module.nodes[start_index]
-    if first.op.name != "_linear" or len(first.outputs) != 1 or len(first.inputs) < 8:
+    if len(first.outputs) != 1:
         return None
-    first_path, first_x, _first_dim, first_bias, first_transpose, first_expert, first_weight_leaf, first_bias_leaf = first.inputs[:8]
+    first_fields = _linear_node_fields(first)
+    if first_fields is None:
+        return None
+    first_path, first_x, _first_dim, first_bias, first_transpose, first_expert, first_weight_leaf, first_bias_leaf = first_fields
     if not (
         isinstance(first_transpose, GraphLiteral)
         and first_transpose.value is False
@@ -1327,9 +1383,12 @@ def _linear_pack_candidate(
     bias_paths: list[GraphPath] = [first_bias_path] if bias_enabled and isinstance(first_bias_path, GraphPath) else []
     for index in range(start_index + 1, len(module.nodes)):
         node = module.nodes[index]
-        if node.op.name != "_linear" or len(node.outputs) != 1 or len(node.inputs) < 8:
+        if len(node.outputs) != 1:
             continue
-        path, x, _dim, bias, transpose, expert, weight_leaf, bias_leaf = node.inputs[:8]
+        fields = _linear_node_fields(node)
+        if fields is None:
+            continue
+        path, x, _dim, bias, transpose, expert, weight_leaf, bias_leaf = fields
         if x != first_x or bias != first_bias or transpose != first_transpose or expert != first_expert:
             continue
         if not (

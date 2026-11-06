@@ -113,7 +113,14 @@ def _path_pattern_regex(pattern: str) -> re.Pattern[str]:
         if name in used:
             pieces.append(f"(?P={name})")
         else:
-            pieces.append(f"(?P<{name}>[^.]+)")
+            # ``__``-prefixed placeholders are the emitter's scope templates:
+            # their values span several dot-separated segments (e.g.
+            # ``model.layers.0``), so they match non-greedily up to the next
+            # literal part of the pattern. Plain placeholders name a single
+            # path segment and stay tight so ambiguous keys cannot shift the
+            # group boundary.
+            group = ".+?" if name.startswith("__") else "[^.]+"
+            pieces.append(f"(?P<{name}>{group})")
             used.add(name)
         cursor = match.end()
     pieces.append(re.escape(pattern[cursor:]))
