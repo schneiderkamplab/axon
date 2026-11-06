@@ -63,6 +63,14 @@ class Config:
     # constraints raised loudly; prefill keeps the composed varlen path
     # either way.
     kv_kernel: str = "torch"
+    # K/V store stage for the paged pool (fleet addition): "torch" runs the
+    # eager advanced-index put (the artifact default); "triton" binds the
+    # fused one-launch K+V scatter
+    # (synapse/axon/codegen2_torch/paged_attention.py,
+    # store_kvcache_triton_paged) — cuda device, float16/float32 pools,
+    # int64 slot mappings, contiguous operands. All constraints raised
+    # loudly; the eager path stays available per-call rules in the wrapper.
+    cache_kernel: str = "torch"
     # Residual-add + rmsnorm kernel for the _fused_add_rmsnorm sites (fleet
     # addition): "torch" runs the eager decomposition (the artifact default);
     # "triton" binds the fused Triton kernel
@@ -90,6 +98,10 @@ class Config:
         assert self.kv_kernel in ("torch", "metal", "triton"), (
             f"kv_kernel must be 'torch', 'metal', or 'triton', "
             f"got {self.kv_kernel!r}"
+        )
+        assert self.cache_kernel in ("torch", "triton"), (
+            f"cache_kernel must be 'torch' or 'triton', "
+            f"got {self.cache_kernel!r}"
         )
         assert self.norm_kernel in ("torch", "triton"), (
             f"norm_kernel must be 'torch' or 'triton', got {self.norm_kernel!r}"

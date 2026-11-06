@@ -43,6 +43,7 @@ __all__ = [
     "PagedAttention",
     "paged_attention",
     "store_kvcache_paged",
+    "store_kvcache_triton_paged",
     "varlen_paged_sdpa",
     "decode_paged_sdpa",
     "metal_decode_paged_sdpa",
@@ -836,6 +837,181 @@ def triton_decode_paged_sdpa(
     return out.reshape(batch, num_heads * head_dim)
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _triton_kv_scatter_kernel(
+        k_cache_ptr,
+        v_cache_ptr,
+        key_ptr,
+        value_ptr,
+        slot_ptr,
+        key_stride_row,
+        key_stride_head,
+        value_stride_row,
+        value_stride_head,
+        pool_row_elems,
+        head_dim,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
+        slot = tl.load(slot_ptr + row).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < head_dim
+        k = tl.load(
+            key_ptr + row * key_stride_row + head * key_stride_head + offs,
+            mask=mask,
+            other=0.0,
+        )
+        v = tl.load(
+            value_ptr + row * value_stride_row + head * value_stride_head + offs,
+            mask=mask,
+            other=0.0,
+        )
+        # slot indexes the flattened (block, block_offset) row space, so the
+        # pool offset is slot * (num_kv_heads * head_dim) + head * head_dim
+        # + element index. int64 math throughout: large pools overflow int32
+        # element offsets.
+        dst = slot * pool_row_elems + head * head_dim + offs
+        tl.store(k_cache_ptr + dst, k, mask=mask)
+        tl.store(v_cache_ptr + dst, v, mask=mask)
+
+
+def store_kvcache_triton_paged(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Store this step's K/V rows as ONE fused Triton kernel launch.
+
+    Same contract as :func:`store_kvcache_paged` (block-addressed pool views
+    ``[num_blocks, block_size, num_kv_heads, head_dim]``, ``key``/``value``
+    ``[N, num_kv_heads, head_dim]`` rows in the packed batch order,
+    ``slot_mapping`` ``[N]`` global slots) but one launch per call writes
+    BOTH tensors, replacing the two advanced-index puts the eager path
+    issues per layer.
+
+    ``key``/``value`` may be strided views exactly as the serving artifact
+    produces them (permuted head-split rows whose reshape stayed a view):
+    the kernel walks them by stride, requiring only a unit innermost stride.
+    The pool views must be contiguous (the engine binds contiguous
+    per-layer slices).
+
+    Semantics: each row is copied bit-exactly to its slot — the store never
+    computes. Rows that share a slot (the graph's parked rows all point at
+    the scratch block) race to the same address under either implementation;
+    their contents are masked out by ``context_lens`` on the read side, so
+    the race is as harmless here as there. Live rows have unique slots and
+    are bitwise-determined.
+
+    Loud raises, no fallbacks: non-cuda devices, missing triton, unsupported
+    dtypes, non-contiguous pools, non-unit innermost key/value strides, and
+    dtype mismatches all raise — the eager path's implicit
+    ``key.to(pool_dtype)`` narrowing becomes an explicit error; align
+    operands at the call site instead. Capture-safe: no host-device syncs,
+    no data-dependent host control flow, so decode CUDA-graph capture
+    records it like the decode kernel.
+
+    Supported pool dtypes: float16 and float32 (bfloat16 pools should use
+    ``cache_kernel='torch'``, mirroring the decode kernel's supported set).
+    ``slot_mapping`` must be int64 (the engine's metadata contract).
+    """
+    if not _HAS_TRITON:
+        raise RuntimeError(
+            "cache_kernel='triton' needs the triton package (bundled with "
+            f"CUDA torch builds); import failed: {_TRITON_IMPORT_ERROR}"
+        )
+    if k_cache.device.type != "cuda":
+        raise ValueError(
+            "store_kvcache_triton_paged requires cuda tensors; got the pool "
+            f"on {k_cache.device.type} (cache_kernel='triton' is cuda-only; "
+            "use cache_kernel='torch' on other devices)"
+        )
+    if key.device.type != "cuda" or value.device.type != "cuda" or (
+        slot_mapping.device.type != "cuda"
+    ):
+        raise ValueError(
+            "store_kvcache_triton_paged requires cuda tensors; got key/value/"
+            f"slot_mapping on {key.device.type}/{value.device.type}/"
+            f"{slot_mapping.device.type}"
+        )
+    dtype = k_cache.dtype
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError(
+            "store_kvcache_triton_paged supports float16/float32 pools; got "
+            f"{dtype} (use cache_kernel='torch' for other cache dtypes)"
+        )
+    if v_cache.dtype != dtype:
+        raise ValueError(
+            "store_kvcache_triton_paged expects one pool dtype; k_cache is "
+            f"{dtype}, v_cache is {v_cache.dtype}"
+        )
+    if key.dtype != dtype or value.dtype != dtype:
+        raise ValueError(
+            "store_kvcache_triton_paged expects key/value in the pool dtype "
+            f"{dtype}; got {key.dtype}/{value.dtype} (the eager store narrows "
+            "implicitly; align operands at the call site or use "
+            "cache_kernel='torch')"
+        )
+    if not k_cache.is_contiguous() or not v_cache.is_contiguous():
+        raise ValueError(
+            "store_kvcache_triton_paged requires contiguous pool views; the "
+            "engine binds contiguous per-layer slices (call "
+            ".contiguous() explicitly if you hold a strided view)"
+        )
+    if key.stride(-1) != 1 or value.stride(-1) != 1:
+        raise ValueError(
+            "store_kvcache_triton_paged requires a unit innermost key/value "
+            f"stride; got {key.stride(-1)}/{value.stride(-1)} (permuted "
+            "head-split rows with contiguous heads are fine)"
+        )
+    if slot_mapping.dtype != torch.int64:
+        raise ValueError(
+            "store_kvcache_triton_paged expects int64 slot_mapping "
+            f"(the engine's metadata contract); got {slot_mapping.dtype}"
+        )
+    if slot_mapping.dim() != 1 or slot_mapping.shape[0] != key.shape[0]:
+        raise ValueError(
+            "store_kvcache_triton_paged expects slot_mapping [N] matching "
+            f"key rows; got {tuple(slot_mapping.shape)} vs key "
+            f"{tuple(key.shape)}"
+        )
+    num_kv_heads, head_dim = k_cache.shape[-2], k_cache.shape[-1]
+    if key.dim() != 3 or key.shape[1:] != (num_kv_heads, head_dim):
+        raise ValueError(
+            "store_kvcache_triton_paged expects key [N, num_kv_heads, "
+            f"head_dim] matching the pool view {tuple(k_cache.shape)}; got "
+            f"{tuple(key.shape)}"
+        )
+    if value.shape != key.shape:
+        raise ValueError(
+            "store_kvcache_triton_paged expects value shaped like key; got "
+            f"{tuple(value.shape)} vs {tuple(key.shape)}"
+        )
+    n = key.shape[0]
+    if n == 0:
+        return
+    block_d = triton.next_power_of_2(head_dim)
+    _triton_kv_scatter_kernel[(n, num_kv_heads)](
+        k_cache,
+        v_cache,
+        key,
+        value,
+        slot_mapping,
+        key.stride(0),
+        key.stride(1),
+        value.stride(0),
+        value.stride(1),
+        num_kv_heads * head_dim,
+        head_dim,
+        BLOCK_D=block_d,
+        num_warps=4 if head_dim >= 128 else 2,
+    )
+
+
 def paged_attention(
     q: torch.Tensor,
     key: torch.Tensor,
@@ -850,6 +1026,7 @@ def paged_attention(
     context: Any | None = None,
     causal: bool = True,
     accelerator: str = "torch",
+    store_kernel: str = "torch",
 ) -> torch.Tensor:
     """One attention step against the engine-owned pool.
 
@@ -864,7 +1041,10 @@ def paged_attention(
     composed gather+mask+SDPA path; ``"metal"`` runs the fused Metal kernel
     (:func:`metal_decode_paged_sdpa`, mps-only, loud raises when
     unavailable). Prefill always runs the composed varlen path — the Metal
-    kernel is decode-only.
+    kernel is decode-only. ``store_kernel`` selects the K/V store stage
+    independently: ``"torch"`` (default) is the eager advanced-index put,
+    ``"triton"`` is the fused one-launch scatter
+    (:func:`store_kvcache_triton_paged`, cuda-only, loud raises).
 
     Whatever the accelerator, decode kernels must preserve the over-declared
     inputs tolerance documented in :func:`decode_paged_sdpa` (padded block
@@ -877,7 +1057,15 @@ def paged_attention(
     """
     if context is None:
         context = get_context()
-    store_kvcache_paged(k_cache, v_cache, key, value, context.slot_mapping)
+    if store_kernel == "triton":
+        store_kvcache_triton_paged(k_cache, v_cache, key, value, context.slot_mapping)
+    elif store_kernel == "torch":
+        store_kvcache_paged(k_cache, v_cache, key, value, context.slot_mapping)
+    else:
+        raise ValueError(
+            f"unknown paged-attention store kernel {store_kernel!r} "
+            "(expected 'torch' or 'triton')"
+        )
     scale = 1.0 / (head_dim**0.5) if scale is None else scale
     if context.is_prefill:
         return varlen_paged_sdpa(
@@ -945,6 +1133,7 @@ class PagedAttention(torch.nn.Module):
         scale: float | None = None,
         causal: bool = True,
         accelerator: str = "torch",
+        store_kernel: str = "torch",
     ) -> None:
         super().__init__()
         if num_heads % num_kv_heads != 0:
@@ -955,6 +1144,11 @@ class PagedAttention(torch.nn.Module):
             raise ValueError(
                 f"unknown PagedAttention accelerator {accelerator!r} "
                 "(expected 'torch', 'metal', or 'triton')"
+            )
+        if store_kernel not in ("torch", "triton"):
+            raise ValueError(
+                f"unknown PagedAttention store_kernel {store_kernel!r} "
+                "(expected 'torch' or 'triton')"
             )
         self.num_heads = int(num_heads)
         self.num_kv_heads = int(num_kv_heads)
@@ -970,6 +1164,10 @@ class PagedAttention(torch.nn.Module):
         # default; the engine binds it post-instantiation from the server's
         # kv_kernel config, like the pool views below.
         self.accelerator = accelerator
+        # K/V store stage: "torch" (eager advanced-index put) or "triton"
+        # (fused one-launch scatter, cuda-only). Same post-instantiation
+        # binding from the server's cache_kernel config.
+        self.store_kernel = store_kernel
         # Engine-owned pool views; None until the runner binds them.
         self.k_cache: torch.Tensor | None = None
         self.v_cache: torch.Tensor | None = None
@@ -983,7 +1181,7 @@ class PagedAttention(torch.nn.Module):
         return (
             f"num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
             f"head_dim={self.head_dim}, causal={self.causal}, "
-            f"accelerator={self.accelerator}"
+            f"accelerator={self.accelerator}, store_kernel={self.store_kernel}"
         )
 
     def forward(
@@ -1026,6 +1224,7 @@ class PagedAttention(torch.nn.Module):
             scale=self.scale,
             causal=self.causal,
             accelerator=self.accelerator,
+            store_kernel=self.store_kernel,
         )
         # [B*S, H*D] merged -> [B, H, S, D] (inverse of merge_heads' permute).
         return out.reshape(batch, seq_len, num_heads, head_dim).transpose(1, 2)

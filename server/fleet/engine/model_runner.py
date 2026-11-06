@@ -83,6 +83,11 @@ class ModelRunner:
                 f"norm_kernel=triton requires device cuda; got {config.device!r} "
                 "(the Triton fused-norm kernel is CUDA-only)"
             )
+        if config.cache_kernel == "triton" and self.device.type != "cuda":
+            raise ValueError(
+                f"cache_kernel=triton requires device cuda; got {config.device!r} "
+                "(the Triton fused KV-scatter kernel is CUDA-only)"
+            )
         if config.act_kernel == "triton" and self.device.type != "cuda":
             raise ValueError(
                 f"act_kernel=triton requires device cuda; got {config.device!r} "
@@ -176,6 +181,8 @@ class ModelRunner:
                 # kernel was requested off its device; per-call shape/dtype
                 # rules raise loudly inside the kernel wrappers).
                 module.accelerator = self.config.kv_kernel
+                # Same binding for the K/V store stage (cache_kernel config).
+                module.store_kernel = self.config.cache_kernel
                 bound += 1
         if bound == 0:
             raise ValueError(

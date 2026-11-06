@@ -36,6 +36,8 @@ def main() -> None:
                         help="kernel for the fused residual-add+rmsnorm sites (default torch)")
     parser.add_argument("--act-kernel", default=None, choices=["torch", "triton"],
                         help="kernel for the fused swiglu + MoE-router sites (default torch)")
+    parser.add_argument("--cache-kernel", default=None, choices=["torch", "triton"],
+                        help="kernel for the K/V store stage (default torch)")
     parser.add_argument("--intrinsics", default=None,
                         help="graph backend intrinsics spec (e.g. 'codegen2-torch:*,__torch_paged_attention'; default: paged attention only)")
     args = parser.parse_args()
@@ -52,6 +54,7 @@ def main() -> None:
         kv_kernel=args.kv_kernel,
         norm_kernel=args.norm_kernel,
         act_kernel=args.act_kernel,
+        cache_kernel=args.cache_kernel,
         backend_intrinsics=args.intrinsics,
     )
     params = GenerateParams(max_new_tokens=args.tokens, temperature=0.0)
