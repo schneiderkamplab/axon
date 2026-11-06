@@ -43,6 +43,7 @@ from synapse.axon.graph_ir.optimize import (
     _FUSED_SWIGLU_OP,
     _NEUTRAL_FUSED_OPS_BY_TARGET,
     _neutral_fused_op_enabled,
+    _rewrite_cross_block_fused_add_rmsnorm,
     _rewrite_neutral_fused_add_rmsnorm,
     _rewrite_neutral_fused_qk_norm_rope,
     _rewrite_neutral_fused_softmax_topk,
@@ -526,14 +527,16 @@ def qwen3_qk_fused_program():
 
 def test_qwen3_serving_graph_fuses_the_residual_norm_sites(qwen3_fused_program) -> None:
     graph, _config = qwen3_fused_program
-    # layers share one qwen3_block definition: one rewrite covers all callsites
+    # stage 1 fuses each block's post-attention residual norm; stage 4 then
+    # fuses the block-entry norm (reading the carried m_prev) and the final
+    # epilogue norm the same way — two sites in the block, one in main
     fused_sites = [
         (module.name, node)
         for module in graph.modules
         for node in module.nodes
         if node.op.name == _FUSED_ADD_RMSNORM_OP
     ]
-    assert [name for name, _node in fused_sites] == ["qwen3_block"]
+    assert sorted(name for name, _node in fused_sites) == ["qwen3", "qwen3_block", "qwen3_block"]
     for _name, node in fused_sites:
         assert len(node.outputs) == 2
         assert node.type_expr.items == tuple(value.type_expr for value in node.outputs)
@@ -833,13 +836,14 @@ def test_qk_norm_rope_survives_the_full_optimizer(qwen3_qk_fused_program) -> Non
     assert isinstance(node.inputs[5], GraphValueRef)
     assert isinstance(node.inputs[6], GraphValueRef | GraphLiteral)
     assert isinstance(node.inputs[7], GraphLiteral) and node.inputs[7].value is True
-    # the q/k norms are gone; the only rmsnorm left in the block is the
-    # block-entry input_layernorm (its residual add lives in the caller's
-    # loop — the cross-module site, deliberately out of scope here)
+    # the q/k norms are gone, and stage 4 has fused the block-entry
+    # input_layernorm into the carried (residual, m_prev) pair — no plain
+    # rmsnorm call remains anywhere in the block
     remaining_norms = [n for n in block.nodes if n.op.name == "NN.rmsnorm"]
-    assert len(remaining_norms) == 1
-    assert isinstance(remaining_norms[0].inputs[0], GraphValueRef)
-    assert remaining_norms[0].inputs[0].name == "x"
+    assert remaining_norms == []
+    head = block.nodes[0]
+    assert head.op.name == _FUSED_ADD_RMSNORM_OP
+    assert [operand.name for operand in head.inputs[:2]] == ["x", "m_prev"]
     assert not [n for n in block.nodes if n.op.name.startswith("Positions.rope_pair")]
     consumed = {
         operand.name
@@ -1784,3 +1788,294 @@ def test_softmax_topk_renormalization_is_order_independent() -> None:
             torch.cumsum(permuted, dim=-1)[..., 7:8],
             torch.cumsum(values, dim=-1)[..., 7:8],
         )
+
+
+# ── cross-block add→norm (stage 4) ────────────────────────────────────────
+
+
+def _two_output_node(id, op, inputs, output_names, source_module):
+    return GraphNode(
+        id=id,
+        op=GraphOp(op),
+        inputs=tuple(inputs),
+        attrs={},
+        outputs=tuple(GraphValue(name, TENSOR_T, TENSOR_T.dims) for name in output_names),
+        source_module=source_module,
+        type_expr=TypeTuple((TENSOR_T, TENSOR_T)),
+        dims=None,
+    )
+
+
+def _cross_block_program():
+    """A minimal layer loop with the post-stage-1 block shape.
+
+    Block: ``NN.rmsnorm`` head on the carried residual, a fused add whose sum
+    is the interior residual, an mlp stand-in, a mid-block cache stand-in
+    (the tail add closes the body, as in every elaborated transformer block),
+    and a tail add whose sum is the carried output. Step: the block call.
+    Main: a two-carry ``core.repeat`` over the block step and a final
+    ``NN.rmsnorm`` epilogue.
+    """
+    noscale = GraphModule(
+        name="NN.rmsnorm_noscale",
+        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
+        outputs=(_ref("y"),),
+        output_names=("y",),
+        nodes=(
+            _node(
+                "noscale:0",
+                "_rmsnorm",
+                (_ref("x"), EPS_LITERAL, NULL_LITERAL, CAST_LITERAL),
+                "y",
+                "NN.rmsnorm_noscale",
+            ),
+        ),
+    )
+    rmsnorm = GraphModule(
+        name="NN.rmsnorm",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("scale_path", SCALE_PATH_T, None),
+        ),
+        outputs=(_ref("ys"),),
+        output_names=("ys",),
+        nodes=(
+            _node("rms:0", "NN.rmsnorm_noscale", (_ref("x"),), "y0", "NN.rmsnorm"),
+            _node(
+                "rms:1",
+                "Params.param_scale",
+                (_ref("y0"), GraphValueRef("scale_path", SCALE_PATH_T, None)),
+                "ys",
+                "NN.rmsnorm",
+            ),
+        ),
+    )
+    param = GraphModule(
+        name="Params.param",
+        inputs=(GraphValue("path", TypePath(), None),),
+        outputs=(_ref("w"),),
+        output_names=("w",),
+        nodes=(
+            _node("param:0", "_params_param", (GraphValueRef("path", TypePath(), None),), "w", "Params.param"),
+        ),
+    )
+    param_scale = GraphModule(
+        name="Params.param_scale",
+        inputs=(
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("scale_path", TypePath(), None),
+        ),
+        outputs=(_ref("ys"),),
+        output_names=("ys",),
+        nodes=(
+            _node(
+                "ps:0",
+                "Params.param",
+                (GraphValueRef("scale_path", TypePath(), None),),
+                "w",
+                "Params.param_scale",
+            ),
+            _node("ps:1", "core.binary.*", (_ref("x"), _ref("w")), "ys", "Params.param_scale"),
+        ),
+    )
+    block = GraphModule(
+        name="blk",
+        inputs=(
+            GraphValue("__scope", TypePath(), None),
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+        ),
+        outputs=(_ref("y"), _ref("kv")),
+        output_names=("y", "kv"),
+        nodes=(
+            _node("blk:0", "NN.rmsnorm", (_ref("x"), GraphPath(False, ("w_in",))), "xn", "blk"),
+            _node("blk:1", "core.binary.*", (_ref("xn"), _ref("xn")), "a", "blk"),
+            _two_output_node(
+                "blk:2",
+                _FUSED_ADD_RMSNORM_OP,
+                (_ref("x"), _ref("a"), GraphPath(False, ("w_post",)), EPS_LITERAL, CAST_LITERAL),
+                ("xn2", "x__g1"),
+                "blk",
+            ),
+            _node("blk:3", "core.binary.*", (_ref("xn2"), _ref("xn2")), "m", "blk"),
+            _node("blk:4", "core.binary.+", (_ref("m"), _ref("m")), "kv", "blk"),
+            _node("blk:5", "core.binary.+", (_ref("x__g1"), _ref("m")), "y", "blk"),
+        ),
+        return_type_expr=TypeTuple((TENSOR_T, TENSOR_T)),
+    )
+    step = GraphModule(
+        name="blk__loop_layers_step_1",
+        inputs=(
+            GraphValue("i", TypeInt(), None),
+            GraphValue("x", TENSOR_T, TENSOR_T.dims),
+            GraphValue("work_kv", TENSOR_T, TENSOR_T.dims),
+        ),
+        outputs=(_ref("y__g1"), _ref("kv__g1")),
+        output_names=("y__g1", "kv__g1"),
+        nodes=(
+            GraphNode(
+                id="step:0",
+                op=GraphOp("blk"),
+                inputs=(GraphPath(True, ("blk",)), _ref("x")),
+                attrs={},
+                outputs=(GraphValue("y__g1", TENSOR_T, TENSOR_T.dims), GraphValue("kv__g1", TENSOR_T, TENSOR_T.dims)),
+                source_module="blk__loop_layers_step_1",
+                type_expr=TypeTuple((TENSOR_T, TENSOR_T)),
+                dims=None,
+            ),
+        ),
+        return_type_expr=TypeTuple((TENSOR_T, TENSOR_T)),
+    )
+    main = GraphModule(
+        name="main",
+        inputs=(GraphValue("x", TENSOR_T, TENSOR_T.dims),),
+        outputs=(_ref("out"),),
+        output_names=("out",),
+        nodes=(
+            GraphNode(
+                id="main:0",
+                op=GraphOp("core.repeat"),
+                inputs=(
+                    GraphLiteral(0, TypeInt()),
+                    GraphLiteral(2, TypeInt()),
+                    GraphLiteral(1, TypeInt()),
+                    _ref("x"),
+                    _ref("x"),
+                ),
+                attrs={
+                    "callee": GraphLiteral("blk__loop_layers_step_1", TypeString()),
+                    "var": GraphLiteral("i", TypeString()),
+                    "arg_count": GraphLiteral(3, TypeInt()),
+                    "carry_count": GraphLiteral(2, TypeInt()),
+                    "carry_0": GraphLiteral("x", TypeString()),
+                    "carry_1": GraphLiteral("work_kv", TypeString()),
+                    "arg_0": GraphLiteral("iter", TypeString()),
+                    "arg_1": GraphLiteral("carry:0", TypeString()),
+                    "arg_2": GraphLiteral("carry:1", TypeString()),
+                },
+                outputs=(
+                    GraphValue("x__g1", TENSOR_T, TENSOR_T.dims),
+                    GraphValue("kv__g1", TENSOR_T, TENSOR_T.dims),
+                ),
+                source_module="main",
+                type_expr=TypeTuple((TENSOR_T, TENSOR_T)),
+                dims=None,
+            ),
+            _node("main:1", "NN.rmsnorm", (_ref("x__g1"), GraphPath(False, ("w_final",))), "out", "main"),
+        ),
+        return_type_expr=TENSOR_T,
+    )
+    return GraphProgram(
+        modules=(main, rmsnorm, noscale, param, param_scale, block, step),
+        main_module="main",
+        pragmas={},
+    )
+
+
+def test_cross_block_rewrites_loop_to_fused_heads() -> None:
+    program = _cross_block_program()
+    fused = _rewrite_cross_block_fused_add_rmsnorm(program, target="codegen2-torch")
+    assert fused is not program
+
+    block = next(module for module in fused.modules if module.name == "blk")
+    # head: fused add+norm reading the widened carry pair; tail add gone
+    assert block.nodes[0].op.name == _FUSED_ADD_RMSNORM_OP
+    assert [operand.name for operand in block.nodes[0].inputs[:2]] == ["x", "m_prev"]
+    assert isinstance(block.nodes[0].inputs[2], GraphPath)
+    assert [value.name for value in block.nodes[0].outputs] == ["xn", "x__res"]
+    # the tail add is dropped; the mid-block cache add survives as the last node
+    assert [node.op.name for node in block.nodes[-1:]] == ["core.binary.+"]
+    assert all(
+        node.op.name != "core.binary.+" or node.outputs[0].name == "kv"
+        for node in block.nodes[1:]
+    )
+    # the interior fused add consumes the head's sum, not the formal
+    interior = next(node for node in block.nodes if node.outputs[0].name == "xn2")
+    assert interior.inputs[0].name == "x__res"
+    # outputs: the unsummed pair plus the untouched second output
+    assert [value.name for value in block.outputs] == ["x__g1", "m", "kv"]
+
+    step = next(module for module in fused.modules if module.name == "blk__loop_layers_step_1")
+    assert [value.name for value in step.inputs] == ["i", "x", "m_prev", "work_kv"]
+    assert [value.name for value in step.outputs] == ["y__g1", "m__g1", "kv__g1"]
+    call = step.nodes[0]
+    assert [operand.name if isinstance(operand, GraphValueRef) else None for operand in call.inputs] == [
+        None,
+        "x",
+        "m_prev",
+    ]
+    assert [value.name for value in call.outputs] == ["y__g1", "m__g1", "kv__g1"]
+
+    main = next(module for module in fused.modules if module.name == "main")
+    repeat = main.nodes[1]
+    assert repeat.op.name == "core.repeat"
+    assert repeat.attrs["carry_count"].value == 3
+    assert [repeat.attrs[f"carry_{index}"].value for index in range(3)] == ["x", "m_prev", "work_kv"]
+    assert [repeat.attrs[f"arg_{position}"].value for position in range(4)] == [
+        "iter",
+        "carry:0",
+        "carry:1",
+        "carry:2",
+    ]
+    assert [getattr(operand, "name", None) for operand in repeat.inputs[3:6]] == ["x", "m0", "x"]
+    assert [value.name for value in repeat.outputs] == ["x__g1", "m__g1", "kv__g1"]
+    zeros = main.nodes[0]
+    assert zeros.op.name == "_zeros"
+    assert zeros.inputs[0].name == "x"
+    assert zeros.inputs[2].value is None
+    epilogue = main.nodes[2]
+    assert epilogue.op.name == _FUSED_ADD_RMSNORM_OP
+    assert [operand.name for operand in epilogue.inputs[:2]] == ["x__g1", "m__g1"]
+
+
+def test_cross_block_inert_without_target() -> None:
+    program = _cross_block_program()
+    assert _rewrite_cross_block_fused_add_rmsnorm(program, target=None) is program
+
+
+def test_cross_block_emitted_model_matches_unfused_baseline() -> None:
+    """The restructured loop computes the same values as the unrewritten one.
+
+    With ``m_prev = 0`` the fused head's ``rmsnorm(x + 0)`` is bit-identical
+    to the plain head norm, and the fused epilogue's sum output is dead, so
+    the fused and unfused emissions must agree bitwise.
+
+    The pipeline runs with ``inline_safe=False``: real serving blocks stay
+    modules because their scope-relative param paths and block-local dim
+    formals defeat call inlining, and this hand-built fixture carries
+    neither, so disabling the phase keeps it in the block-module shape the
+    pass targets. Both sides run the same config.
+    """
+    from synapse.axon import GraphOptimizeConfig, optimize_graph_program
+    from synapse.axon.codegen2_torch import emit_model_code_from_graph_ir
+
+    baseline = optimize_graph_program(
+        _cross_block_program(),
+        config=GraphOptimizeConfig(backend_intrinsics=None, inline_safe=False),
+    )
+    fused = optimize_graph_program(
+        _cross_block_program(),
+        config=GraphOptimizeConfig(backend_intrinsics="codegen2-torch", inline_safe=False),
+    )
+    # the restructure must have fired in the full pipeline
+    block = next(module for module in fused.modules if module.name == "blk")
+    assert block.nodes[0].op.name == _FUSED_ADD_RMSNORM_OP
+
+    namespace: dict[str, object] = {}
+    exec(emit_model_code_from_graph_ir(baseline), namespace)
+    baseline_cls = namespace["GeneratedAxonModel"]
+    namespace = {}
+    exec(emit_model_code_from_graph_ir(fused), namespace)
+    fused_cls = namespace["GeneratedAxonModel"]
+
+    state = {
+        "w_in": torch.arange(8, dtype=torch.float32) / 9.0 + 0.25,
+        "w_post": torch.arange(8, dtype=torch.float32) / 7.0 + 0.5,
+        "w_final": torch.arange(8, dtype=torch.float32) / 11.0 + 0.75,
+    }
+    baseline_model = baseline_cls.from_state_dict(state)
+    fused_model = fused_cls.from_state_dict(state)
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(7))
+
+    expected = baseline_model.forward(x=x)
+    actual = fused_model.forward(x=x)
+    assert torch.equal(actual, expected)

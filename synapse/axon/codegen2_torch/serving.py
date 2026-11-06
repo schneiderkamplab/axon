@@ -251,9 +251,9 @@ def _transform_paged_block(module: GraphModule) -> tuple[GraphModule, tuple[int,
         if not any(ref in removed_outputs for ref in _operand_value_ref_names(operand))
     )
     kept_outputs = tuple(staged.outputs[index] for index in kept_output_positions)
-    if len(kept_outputs) != 1:
+    if len(kept_outputs) < 1:
         raise ValueError(
-            f"serving profile expects the paged block {module.name!r} to keep exactly one "
+            f"serving profile expects the paged block {module.name!r} to keep at least one "
             f"non-cache output; kept {len(kept_outputs)}"
         )
     pruned = _reachable_nodes(staged, kept_outputs)
@@ -332,9 +332,9 @@ def _transform_loop_step(
         for operand in staged.outputs
         if not any(ref in cache_outputs for ref in _operand_value_ref_names(operand))
     )
-    if len(kept_outputs) != 1:
+    if len(kept_outputs) < 1:
         raise ValueError(
-            f"serving profile expects the loop step {module.name!r} to keep exactly one "
+            f"serving profile expects the loop step {module.name!r} to keep at least one "
             f"non-cache output; kept {len(kept_outputs)}"
         )
     return _strip_module(staged, new_outputs=kept_outputs)

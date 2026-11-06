@@ -7154,6 +7154,399 @@ def _rewrite_neutral_fused_softmax_topk(
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
+def _rewrite_cross_block_fused_add_rmsnorm(graph: GraphProgram, *, target: str | None) -> GraphProgram:
+    """Fuse every block-boundary residual add into the following rmsnorm.
+
+    The layer loop of a transformer block stack ends each block with
+    ``y = residual + mlp_out`` and the next block (or the epilogue) opens
+    with ``NN.rmsnorm(y)`` — an unfused add plus the multi-kernel rmsnorm
+    decomposition at every one of the N-1 interior boundaries plus the
+    final norm. This pass restructures the loop so the boundary pair is
+    one ``_fused_add_rmsnorm`` launch:
+
+    - each block head replaces its entry ``NN.rmsnorm`` with
+      ``_fused_add_rmsnorm(y_prev, m_prev, w_in, eps) -> (xn, y)`` and the
+      block drops its tail add, returning the unsummed pair
+      ``(residual, mlp_out)`` instead of the sum;
+    - the loop carry widens from ``residual`` to ``(residual, mlp_out)``
+      (the repeat machinery already supports multi-value carries);
+    - the first block reads a zeros ``mlp_out`` — ``rmsnorm(x + 0)`` is
+      bit-identical to ``rmsnorm(x)`` — so no block unroll is needed;
+    - the epilogue norm fuses with the last block's pair the same way.
+
+    Every block reads its OWN ``input_layernorm`` weight at its head, so no
+    out-of-range or cross-scope parameter path arises. The pass fires only
+    when the whole loop shape matches (single repeat, single block call,
+    rmsnorm head, tail add feeding the carried output); anything else keeps
+    the graph unchanged — never a partial rewrite.
+    """
+    if not _neutral_fused_op_enabled(target, _FUSED_ADD_RMSNORM_OP):
+        return graph
+    modules_by_name = {module.name: module for module in graph.modules}
+    main = modules_by_name.get(graph.main_module)
+    if main is None:
+        return graph
+    repeats = [node for node in main.nodes if node.op.name == "core.repeat"]
+    if len(repeats) != 1:
+        return graph
+    repeat = repeats[0]
+    step_name = getattr(repeat.attrs.get("callee"), "value", None)
+    step = modules_by_name.get(str(step_name)) if step_name is not None else None
+    if step is None:
+        return graph
+    carry_count = getattr(repeat.attrs.get("carry_count"), "value", None)
+    if carry_count != 2:
+        return graph
+    module_calls = [node for node in step.nodes if node.op.name in modules_by_name and node.op.name != step.name]
+
+    def _has_norm_head(module: GraphModule) -> bool:
+        return (
+            bool(module.nodes)
+            and module.nodes[0].op.name == "NN.rmsnorm"
+            and len(module.nodes[0].inputs) == 2
+        )
+
+    # builtin ops flatten into modules too (Cache.append and friends), so the
+    # step can call several modules; only the norm-headed one is a block.
+    module_calls = [node for node in module_calls if _has_norm_head(modules_by_name[node.op.name])]
+    if len(module_calls) != 1:
+        return graph
+    call = module_calls[0]
+    block = modules_by_name[call.op.name]
+
+    # ── block shape: rmsnorm head on the carried residual, fused-add
+    # residual feeding a tail add whose sum is the carried output.
+    # The carried residual is the block's first Tensor formal — leading
+    # scope/iter formals may exist or may have been pruned away, so the
+    # position is derived, never assumed. (Call-site refs carry concretized
+    # dims while callee formals keep the symbolic ones, so the call/formal
+    # binding is positional, not by operand equality.)
+    x_pos = next(
+        (index for index, value in enumerate(block.inputs) if isinstance(value.type_expr, TypeTensor)),
+        None,
+    )
+    if x_pos is None or x_pos >= len(call.inputs) or not isinstance(call.inputs[x_pos], GraphValueRef):
+        return graph
+    x_formal = block.inputs[x_pos]
+    nodes = block.nodes
+    if not nodes or nodes[0].op.name != "NN.rmsnorm" or len(nodes[0].inputs) != 2:
+        return graph
+    head_norm = nodes[0]
+    if not (
+        isinstance(head_norm.inputs[0], GraphValueRef) and head_norm.inputs[0].name == x_formal.name
+    ):
+        return graph
+    weight_operand = head_norm.inputs[1]
+    if not isinstance(weight_operand, GraphPath):
+        return graph
+    tail = nodes[-1]
+    if tail.op.name != "core.binary.+" or len(tail.inputs) != 2 or len(tail.outputs) != 1:
+        return graph
+    if block.outputs[0].name != tail.outputs[0].name:
+        return graph
+    residual_operand, m_operand = tail.inputs
+    if not isinstance(residual_operand, GraphValueRef) or not isinstance(m_operand, GraphValueRef):
+        return graph
+    producers = {value.name: node for node in nodes for value in node.outputs}
+    residual_node = producers.get(residual_operand.name)
+    m_node = producers.get(m_operand.name)
+    if residual_node is None or m_node is None:
+        return graph
+    if residual_node.op.name != _FUSED_ADD_RMSNORM_OP or residual_node.outputs[1].name != residual_operand.name:
+        return graph
+    if len(residual_node.inputs) != 5:
+        return graph
+    # the producing fused add supplies the eps/cast operands the head and
+    # epilogue fused nodes need (same symbol scope, same flag)
+    eps_operand, cast_flag = residual_node.inputs[3], residual_node.inputs[4]
+    m_value = m_node.outputs[0]
+    # The head fuses ``rmsnorm(x)`` into ``fused_add_rmsnorm(y_prev, m_prev)``
+    # whose sum output replaces the formal for EVERY interior consumer, so
+    # interior use counts are irrelevant — but a block output that reads the
+    # formal directly would leak the pre-rewrite value into the contract.
+    if any(
+        isinstance(operand, GraphValueRef) and operand.name == x_formal.name
+        for output in block.outputs
+        for operand in _operand_value_refs(output)
+    ):
+        return graph
+    # the second output (the cache value) must survive the tail drop
+    if producers.get(block.outputs[1].name) is tail:
+        return graph
+
+    # ── step shape: the block call's first tensor formal is the step's
+    # carried residual and the residual threads back out through the call's
+    # first output (step outputs align 1:1 with the repeat carries).
+    step_x_pos = next(
+        (index for index, value in enumerate(step.inputs) if isinstance(value.type_expr, TypeTensor)),
+        None,
+    )
+    if step_x_pos is None:
+        return graph
+    if len(step.outputs) != 2 or len(call.outputs) < 2:
+        return graph
+    if step.outputs[0].name != call.outputs[0].name:
+        return graph
+
+    # ── main shape: the repeat seeds carry 0 with a main value produced
+    # before the loop, and the epilogue norm is the ONLY consumer of the
+    # loop's residual output (the rewrite changes that value's meaning from
+    # the summed residual to the unsummed pair). The residual formal must be
+    # the loop's first carry.
+    arg_count = int(getattr(repeat.attrs["arg_count"], "value"))
+    if arg_count != len(step.inputs):
+        return graph
+    old_bindings = {
+        position: str(getattr(repeat.attrs[f"arg_{position}"], "value"))
+        for position in range(arg_count)
+    }
+    if len(repeat.inputs) < 5 or old_bindings.get(step_x_pos) != "carry:0":
+        return graph
+    if repeat.attrs.get("arg_2", GraphLiteral(value=None, type_expr=TypeNull())).value != "carry:1":
+        return graph
+    repeat_index = main.nodes.index(repeat)
+    seed_value = repeat.inputs[3]
+    if not isinstance(seed_value, GraphValueRef):
+        return graph
+    if not any(value.name == seed_value.name for value in main.inputs):
+        seed_producer_index = next(
+            (
+                index
+                for index, node in enumerate(main.nodes)
+                if any(value.name == seed_value.name for value in node.outputs)
+            ),
+            None,
+        )
+        if seed_producer_index is None or seed_producer_index > repeat_index:
+            return graph
+    epilogue = next(
+        (
+            node
+            for node in main.nodes
+            if node.op.name == "NN.rmsnorm"
+            and node.inputs
+            and isinstance(node.inputs[0], GraphValueRef)
+            and node.inputs[0].name == repeat.outputs[0].name
+        ),
+        None,
+    )
+    if epilogue is None or len(epilogue.inputs) != 2 or not isinstance(epilogue.inputs[1], GraphPath):
+        return graph
+    if any(
+        node is not epilogue
+        and any(
+            isinstance(ref, GraphValueRef) and ref.name == repeat.outputs[0].name
+            for operand in (*node.inputs, *node.attrs.values())
+            for ref in _operand_value_refs(operand)
+        )
+        for node in main.nodes
+    ):
+        return graph
+
+    # ── rewrite the block: fused head, no tail add, (residual, m) outputs.
+    m_formal = GraphValue(name="m_prev", type_expr=m_value.type_expr, dims=m_value.dims)
+    residual_out = GraphValue(
+        name=f"{x_formal.name}__res",
+        type_expr=x_formal.type_expr,
+        dims=x_formal.dims,
+    )
+    fused_head = GraphNode(
+        id=head_norm.id,
+        op=GraphOp(_FUSED_ADD_RMSNORM_OP),
+        inputs=(
+            GraphValueRef(x_formal.name, x_formal.type_expr, x_formal.dims),
+            GraphValueRef(m_formal.name, m_formal.type_expr, m_formal.dims),
+            weight_operand,
+            eps_operand,
+            cast_flag,
+        ),
+        attrs={},
+        outputs=(head_norm.outputs[0], residual_out),
+        source_module=head_norm.source_module,
+        type_expr=TypeTuple((head_norm.outputs[0].type_expr, residual_out.type_expr)),
+        dims=None,
+    )
+    new_block_nodes: list[GraphNode] = [fused_head]
+    for node in nodes[1:-1]:
+        rewired_inputs = tuple(
+            (
+                GraphValueRef(residual_out.name, residual_out.type_expr, residual_out.dims)
+                if isinstance(operand, GraphValueRef) and operand.name == x_formal.name
+                else operand
+            )
+            for operand in node.inputs
+        )
+        new_block_nodes.append(replace(node, inputs=rewired_inputs))
+    new_block_outputs = (
+        GraphValueRef(
+            residual_operand.name,
+            residual_operand.type_expr,
+            residual_operand.dims,
+        ),
+        GraphValueRef(m_value.name, m_value.type_expr, m_value.dims),
+        block.outputs[1],
+    )
+    new_block = replace(
+        block,
+        inputs=(*block.inputs[: x_pos + 1], m_formal, *block.inputs[x_pos + 1 :]),
+        nodes=tuple(new_block_nodes),
+        outputs=new_block_outputs,
+        return_type_expr=TypeTuple(tuple(value.type_expr for value in new_block_outputs)),
+    )
+
+    # ── rewrite the step: thread the widened carry through the call.
+    step_m_formal = GraphValue(name="m_prev", type_expr=m_value.type_expr, dims=m_value.dims)
+    m_call_out = GraphValue(name="m__g1", type_expr=m_value.type_expr, dims=m_value.dims)
+    call_m_ref = GraphValueRef(step_m_formal.name, step_m_formal.type_expr, step_m_formal.dims)
+    new_call_inputs = (*call.inputs[: x_pos + 1], call_m_ref, *call.inputs[x_pos + 1 :])
+    new_call_outputs = (call.outputs[0], m_call_out, *call.outputs[1:])
+    new_call = replace(
+        call,
+        inputs=new_call_inputs,
+        outputs=new_call_outputs,
+        type_expr=TypeTuple(tuple(value.type_expr for value in new_call_outputs)),
+    )
+    new_step_nodes: list[GraphNode] = []
+    for node in step.nodes:
+        if node is call:
+            new_step_nodes.append(new_call)
+        else:
+            new_step_nodes.append(node)
+    new_step_outputs = (
+        step.outputs[0],
+        GraphValueRef(m_call_out.name, m_call_out.type_expr, m_call_out.dims),
+        step.outputs[1],
+    )
+    new_step = replace(
+        step,
+        inputs=(*step.inputs[: step_x_pos + 1], step_m_formal, *step.inputs[step_x_pos + 1 :]),
+        nodes=tuple(new_step_nodes),
+        outputs=new_step_outputs,
+        return_type_expr=TypeTuple(tuple(value.type_expr for value in new_step_outputs)),
+    )
+
+    # ── rewrite main: zeros seed for the first block's m_prev, widened
+    # repeat, fused epilogue norm.
+    m_dim_names = [str(dim) for dim in (m_value.dims or ())]
+    if not m_dim_names or any(not dim.isidentifier() for dim in m_dim_names):
+        return graph
+    shape_expr = GraphExpr(
+        op=GraphOp("core.list"),
+        inputs=tuple(GraphValueRef(dim, TypeDim()) for dim in m_dim_names),
+        attrs={},
+        type_expr=TypeList(TypeDim()),
+        dims=None,
+    )
+    m_seed = GraphValue(name="m0", type_expr=m_value.type_expr, dims=m_value.dims)
+    # The primitive (not the ``Tensor.zeros`` builtin module, whose body
+    # hardcodes a float32 dtype for the positions grid): with an explicit
+    # null dtype both the eager interpreter and the emitted template take
+    # the reference tensor's dtype, so the seed matches the residual stream.
+    zeros_node = GraphNode(
+        id=f"{repeat.id}:m_prev_zero",
+        op=GraphOp("_zeros"),
+        inputs=(seed_value, shape_expr, GraphLiteral(value=None, type_expr=TypeString())),
+        attrs={},
+        outputs=(m_seed,),
+        source_module=main.name,
+        type_expr=m_seed.type_expr,
+        dims=m_seed.dims,
+    )
+    m_out_value = GraphValue(name="m__g1", type_expr=m_value.type_expr, dims=m_value.dims)
+    new_repeat_inputs = (*repeat.inputs[:4], GraphValueRef(m_seed.name, m_seed.type_expr, m_seed.dims), *repeat.inputs[4:])
+    new_repeat_outputs = (repeat.outputs[0], m_out_value, repeat.outputs[1])
+    new_attrs: dict[str, GraphLiteral] = {
+        key: value
+        for key, value in repeat.attrs.items()
+        if not (key.startswith("arg_") or key.startswith("carry_"))
+    }
+    new_attrs["arg_count"] = GraphLiteral(value=int(getattr(repeat.attrs["arg_count"], "value")) + 1, type_expr=TypeInt())
+    new_attrs["carry_count"] = GraphLiteral(value=3, type_expr=TypeInt())
+    # carry_k holds the bound STEP FORMAL name (the lowering derives it from
+    # the loop's carry variables, which are the step formals); the seed input
+    # keeps its own main-module value name (m0).
+    for index, name in enumerate((repeat.attrs["carry_0"].value, step_m_formal.name, repeat.attrs["carry_1"].value)):
+        new_attrs[f"carry_{index}"] = GraphLiteral(value=name, type_expr=repeat.attrs["carry_0"].type_expr)
+    # Rebind the repeat args for the widened step signature: formals up to
+    # the residual keep their bindings, every later formal shifts one position
+    # right — its carry index grows by one (the m carry inserts after carry 0)
+    # and its extra-input index grows by one (the m0 seed inserts after the
+    # seeds) — and the inserted m_prev formal binds the new carry 1.
+    for position, old in old_bindings.items():
+        if position <= step_x_pos:
+            new_attrs[f"arg_{position}"] = GraphLiteral(value=old, type_expr=repeat.attrs["arg_0"].type_expr)
+        elif old.startswith("carry:"):
+            new_attrs[f"arg_{position + 1}"] = GraphLiteral(
+                value=f"carry:{int(old.removeprefix('carry:')) + 1}", type_expr=repeat.attrs["arg_0"].type_expr
+            )
+        elif old.startswith("input:"):
+            index = int(old.removeprefix("input:"))
+            if index < 3 + carry_count:
+                return graph
+            new_attrs[f"arg_{position + 1}"] = GraphLiteral(
+                value=f"input:{index + 1}", type_expr=repeat.attrs["arg_0"].type_expr
+            )
+        else:
+            return graph
+    new_attrs[f"arg_{step_x_pos + 1}"] = GraphLiteral(value="carry:1", type_expr=repeat.attrs["arg_0"].type_expr)
+    new_repeat = replace(
+        repeat,
+        inputs=new_repeat_inputs,
+        outputs=new_repeat_outputs,
+        attrs=new_attrs,
+        type_expr=TypeTuple(tuple(value.type_expr for value in new_repeat_outputs)),
+    )
+    m_loop_ref = GraphValueRef(m_out_value.name, m_out_value.type_expr, m_out_value.dims)
+    fused_epilogue = GraphNode(
+        id=epilogue.id,
+        op=GraphOp(_FUSED_ADD_RMSNORM_OP),
+        inputs=(
+            epilogue.inputs[0],
+            m_loop_ref,
+            epilogue.inputs[1],
+            eps_operand,
+            cast_flag,
+        ),
+        attrs={},
+        outputs=(epilogue.outputs[0], GraphValue(
+            name=f"{epilogue.outputs[0].name}__res",
+            type_expr=epilogue.outputs[0].type_expr,
+            dims=epilogue.outputs[0].dims,
+        )),
+        source_module=epilogue.source_module,
+        type_expr=TypeTuple(tuple(value.type_expr for value in (
+            epilogue.outputs[0],
+            GraphValue(f"{epilogue.outputs[0].name}__res", epilogue.outputs[0].type_expr, epilogue.outputs[0].dims),
+        ))),
+        dims=None,
+    )
+    new_main_nodes: list[GraphNode] = []
+    for node in main.nodes:
+        if node is repeat:
+            new_main_nodes.append(zeros_node)
+            new_main_nodes.append(new_repeat)
+        elif node is epilogue:
+            new_main_nodes.append(fused_epilogue)
+        else:
+            new_main_nodes.append(node)
+    new_main = replace(main, nodes=tuple(new_main_nodes))
+    new_modules = tuple(new_main if module is main else new_step if module is step else new_block if module is block else module for module in graph.modules)
+    return replace(graph, modules=new_modules)
+
+
+def _operand_value_refs(operand: GraphOperand) -> tuple[GraphValueRef, ...]:
+    """Every ``GraphValueRef`` reachable in an operand, recursing into
+    ``GraphExpr`` inputs and attributes (literals and paths hold none)."""
+    if isinstance(operand, GraphValueRef):
+        return (operand,)
+    if isinstance(operand, GraphExpr):
+        refs: list[GraphValueRef] = []
+        for item in (*operand.inputs, *operand.attrs.values()):
+            refs.extend(_operand_value_refs(item))
+        return tuple(refs)
+    return ()
+
+
 def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | None) -> GraphProgram:
     """Fuse per-head q/k rmsnorm + rope-pair into ``_fused_qk_norm_rope``.
 
@@ -17604,6 +17997,20 @@ def optimize_graph_program(
             candidate = _alpha_rename_shadowed_type_dims(candidate)
             candidate = _sanitize_graph_constraints(candidate)
             _validate_optimizer_graph(candidate, phase="neutral_fused_softmax_topk")
+            current = candidate
+        # The cross-block add→norm restructure runs last among the neutral
+        # fused-op phases: it consumes the per-block ``_fused_add_rmsnorm``
+        # sites the earlier phase created (for the eps/cast operands) and
+        # reshapes the layer loop, so it must see the fully fused blocks.
+        candidate = (
+            _rewrite_cross_block_fused_add_rmsnorm(current, target=backend_intrinsic_target)
+            if _neutral_fused_op_enabled(backend_intrinsic_target, _FUSED_ADD_RMSNORM_OP)
+            else current
+        )
+        if candidate != current:
+            candidate = _alpha_rename_shadowed_type_dims(candidate)
+            candidate = _sanitize_graph_constraints(candidate)
+            _validate_optimizer_graph(candidate, phase="cross_block_fused_add_rmsnorm")
             current = candidate
         if config.constant_folding:
             with _graph_opt_timing(debug_timings, iteration=iteration, phase="hoist_and_post_inline", graph=current):
