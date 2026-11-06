@@ -8,6 +8,7 @@ from typing import Any
 from ..ast import DimExprBinary, TypeBool, TypeDim, TypeFloat, TypeInt, TypeOptional
 from ..ast import TypeTensor
 from ..codegen2_common import normalize_primitive_op
+from ..codegen2_common.serving import SERVING_HEAD_META_KEY, lower_graph_for_serving
 from ..codegen2_torch.core import (
     _DirectTorchEmitter,
     _dim_ident,
@@ -133,6 +134,12 @@ def _normalize_primitive_op(name: str) -> str:
     return normalize_primitive_op(name)
 
 
+# The serving-profile paged-attention intrinsic is emitted as a statement by
+# the jax emitter (never a primitive expression) and is part of the supported
+# surface even though no generic primitive lowering exists for it.
+_EMITTER_STATEMENT_PRIMITIVES = frozenset({"_jax_paged_attention"})
+
+
 def non_obvious_jax_ops(graph: GraphProgram) -> tuple[JaxUnsupportedOp, ...]:
     counts: Counter[str] = Counter()
     module_names = {module.name for module in graph.modules}
@@ -143,6 +150,8 @@ def non_obvious_jax_ops(graph: GraphProgram) -> tuple[JaxUnsupportedOp, ...]:
                 continue
             primitive = _normalize_primitive_op(op)
             if primitive in SHARED_COMMON_PRIMITIVES or primitive in SUPPORTED_JAX_PRIMITIVES:
+                continue
+            if primitive in _EMITTER_STATEMENT_PRIMITIVES:
                 continue
             counts[primitive] += 1
     return tuple(
@@ -348,12 +357,51 @@ def _jax_materialize_packed_parameters(
 
 
 class _DirectJaxEmitter(_DirectTorchEmitter):
+    PAGED_INTRINSIC_OP = "__jax_paged_attention"
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._static_param_ops: dict[str, str] = _collect_static_param_paths(self.program)
         self._emitted_module_attrs: list[str] = []
         self.state_key_filter_prefixes = _state_key_filter_prefixes(self.program)
         self.needs_expert_banks = _graph_uses_expert_linear(self.program)
+
+    def _paged_state_threading_modules(self) -> set[str]:
+        """Modules that must thread the functional paged state.
+
+        JAX arrays are immutable, so the paged runtime takes the pool as a
+        value: the paged kernel consumes ``(kv_pool, block_tables,
+        context_lens, slot_mapping, positions)`` and returns the pool with
+        this step's K/V scattered in. The state is emitter-level plumbing
+        (the graph never sees it), threaded through every module on a path
+        from ``main`` to a paged site as an extra ``__paged_state`` formal
+        that the module returns rebound alongside its outputs.
+        """
+        if self.emit_profile != "serving" or not self._paged_attention_sites:
+            return set()
+        threads: set[str] = set()
+        for module in self.program.modules:
+            if any(node.op.name == self.PAGED_INTRINSIC_OP for node in module.nodes):
+                threads.add(module.name)
+        callers: dict[str, set[str]] = {}
+        for module in self.program.modules:
+            for node in module.nodes:
+                if node.op.name in self.modules_by_name and node.op.name != module.name:
+                    callers.setdefault(node.op.name, set()).add(module.name)
+                if node.op.name == "core.repeat":
+                    callee = node.attrs.get("callee")
+                    if isinstance(callee, GraphLiteral) and isinstance(callee.value, str):
+                        callers.setdefault(callee.value, set()).add(module.name)
+        changed = True
+        while changed:
+            changed = False
+            for callee, callee_callers in callers.items():
+                if callee in threads:
+                    for caller in callee_callers:
+                        if caller not in threads:
+                            threads.add(caller)
+                            changed = True
+        return threads
 
     def emit(self) -> str:
         return super().emit().replace(f"class {self.class_name}(nn.Module):", f"class {self.class_name}:")
@@ -366,6 +414,9 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 8, "object.__setattr__(self, '_compiled_fn', None)")
         add(lines, 8, "object.__setattr__(self, '_compiled_cached_fn', None)")
         add(lines, 8, "object.__setattr__(self, '_compiled_seq2seq_by_decoder_length', {})")
+        if self.emit_profile == "serving":
+            add(lines, 8, "object.__setattr__(self, '_compiled_serving_fn', None)")
+            add(lines, 8, "object.__setattr__(self, '_compiled_head_fn', None)")
         add(lines, 8, "object.__setattr__(self, 'config', dict(({} if _MODEL_CONFIG is None else _MODEL_CONFIG) if config is None else config))")
         add(lines, 8, "jit_default = str(os.environ.get('AXON_JAX_ENABLE_JIT', '1')).strip().lower()")
         add(lines, 8, "object.__setattr__(self, '_jit_enabled', jit_default not in {'0', 'false', 'no', 'off'})")
@@ -480,6 +531,9 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 4, "_render_path = staticmethod(_common_render_path)")
         add(lines, 4, "_require_value = staticmethod(_common_require_value)")
         add(lines, 4, f"_HAS_EXPERT_LINEAR = {bool(self.needs_expert_banks)!r}")
+        if self.emit_profile == "serving":
+            assert self.paged_prefill_masking is not None
+            add(lines, 4, f"serving_prefill_masking = {self.paged_prefill_masking!r}")
         add(lines, 4, f"_STATE_KEY_FILTER_PREFIXES = {self.state_key_filter_prefixes!r}")
         add(lines, 4, f"_PACKED_PARAMETER_SPECS = {tuple(_packed_parameter_spec_payload(item) for item in self.program.packed_parameters)!r}")
         add(lines, 4, "")
@@ -1201,6 +1255,78 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 12, "y = y + bias.reshape((1, -1, 1))")
         add(lines, 8, "return y")
         add(lines, 4, "")
+        if self.emit_profile == "serving":
+            self._emit_paged_attention_kernels(lines)
+
+    def _emit_paged_attention_kernels(self, lines: list[str]) -> None:
+        """Emit one functional paged-attention kernel per site geometry.
+
+        Mirrors the torch ``PagedAttention`` semantics with a functional pool:
+        the fresh K/V rows scatter into the engine-owned pool at
+        ``slot_mapping`` (row-major ``B*S`` order), the updated pool gathers
+        K/V through the block tables, and one uniform per-row mask serves
+        decode and prefill alike — key ``k`` is live for query row ``r`` iff
+        ``k <= positions[b, r]`` and ``k < context_lens[b]`` (``context_lens``
+        includes the current tokens; the runner parks padded decode rows on
+        the scratch block with ``context_lens=1``, so no row is fully
+        masked). Scores and softmax run in float32; the output returns in the
+        value dtype, matching the torch kernel's contract.
+
+        Geometry comes from the runtime operand shapes (the site scan keyed
+        the attr by the same head geometry), and ``block_size`` from the pool,
+        so the artifact stays config-driven. The pool layout is the torch
+        runner's: ``[2, L, blocks, block_size, kv_heads, head_dim]``.
+        """
+        add = self._add
+        if self.paged_prefill_masking != "causal":
+            raise ValueError(
+                "the jax paged kernel supports causal prefill masking only; the "
+                f"program requests {self.paged_prefill_masking!r}"
+            )
+        for site in self._paged_attention_sites:
+            attr = site["attr"]
+            add(lines, 4, f"def {attr}(self, q, k, v, layer_idx, paged_state):")
+            add(lines, 8, "kv_pool, block_tables, context_lens, slot_mapping, positions = paged_state")
+            add(lines, 8, "batch = q.shape[0]")
+            add(lines, 8, "seq_len = q.shape[2]")
+            add(lines, 8, "num_heads = q.shape[1]")
+            add(lines, 8, "num_kv_heads = k.shape[1]")
+            add(lines, 8, "head_dim = q.shape[3]")
+            add(lines, 8, "k_layer = kv_pool[0, layer_idx]")
+            add(lines, 8, "v_layer = kv_pool[1, layer_idx]")
+            # Store: fresh rows scatter into the pool at slot_mapping.
+            add(lines, 8, "k_rows = jnp.transpose(k, (0, 2, 1, 3)).reshape(batch * seq_len, num_kv_heads, head_dim).astype(kv_pool.dtype)")
+            add(lines, 8, "v_rows = jnp.transpose(v, (0, 2, 1, 3)).reshape(batch * seq_len, num_kv_heads, head_dim).astype(kv_pool.dtype)")
+            add(lines, 8, "slots = slot_mapping.reshape(batch * seq_len).astype(jnp.int32)")
+            add(lines, 8, "k_flat = k_layer.reshape(-1, num_kv_heads, head_dim)")
+            add(lines, 8, "v_flat = v_layer.reshape(-1, num_kv_heads, head_dim)")
+            add(lines, 8, "k_layer = k_flat.at[slots].set(k_rows).reshape(k_layer.shape)")
+            add(lines, 8, "v_layer = v_flat.at[slots].set(v_rows).reshape(v_layer.shape)")
+            add(lines, 8, "new_pool = kv_pool.at[0, layer_idx].set(k_layer).at[1, layer_idx].set(v_layer)")
+            # Gather K/V through the block tables; padded -1 entries clamp to
+            # block 0 and are masked out by context_lens.
+            add(lines, 8, "table_width = block_tables.shape[1]")
+            add(lines, 8, "total_keys = table_width * kv_pool.shape[3]")
+            add(lines, 8, "bt = jnp.maximum(block_tables, 0)")
+            add(lines, 8, "K = jnp.transpose(k_layer[bt].reshape(batch, total_keys, num_kv_heads, head_dim), (0, 2, 1, 3))")
+            add(lines, 8, "V = jnp.transpose(v_layer[bt].reshape(batch, total_keys, num_kv_heads, head_dim), (0, 2, 1, 3))")
+            # GQA: repeat KV heads up to the query head count.
+            add(lines, 8, "group = num_heads // num_kv_heads")
+            add(lines, 8, "if group > 1:")
+            add(lines, 12, "K = jnp.repeat(K, group, axis=1)")
+            add(lines, 12, "V = jnp.repeat(V, group, axis=1)")
+            # Uniform mask: decode rows keep k < context_len; prefill rows are
+            # additionally causal through k <= position.
+            add(lines, 8, "keys = jnp.arange(total_keys, dtype=jnp.int32)")
+            add(lines, 8, "keep = (keys[None, None, :] <= positions[:, :, None]) & (keys[None, None, :] < context_lens[:, None, None])")
+            add(lines, 8, "scale = 1.0 / (float(head_dim) ** 0.5)")
+            add(lines, 8, "scores = jnp.matmul(q.astype(jnp.float32), jnp.swapaxes(K.astype(jnp.float32), -1, -2)) * scale")
+            add(lines, 8, "scores = jnp.where(keep[:, None, :, :], scores, jnp.asarray(-jnp.inf, dtype=jnp.float32))")
+            add(lines, 8, "probs = jax.nn.softmax(scores, axis=-1)")
+            add(lines, 8, "out = jnp.matmul(probs, V.astype(jnp.float32)).astype(v.dtype)")
+            add(lines, 8, "return out, (new_pool, block_tables, context_lens, slot_mapping, positions)")
+            add(lines, 4, "")
+
     def _emit_load_state_dict(self, lines: list[str]) -> None:
         add = self._add
         add(lines, 4, "def load_state_dict(self, state_dict, *, quantize=False, param_devices=None):")
@@ -1264,6 +1390,9 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         return f"self.{getter}(self._compose_path({base_expr}, {leaf_expr}))"
 
     def _emit_forward(self, lines: list[str]) -> None:
+        if self.emit_profile == "serving":
+            self._emit_forward_serving(lines)
+            return
         main = self.modules_by_name[self.program.main_module]
         add = self._add
         add(lines, 4, "def _forward(self, input_ids=None, **inputs):")
@@ -1419,6 +1548,98 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 16, "break")
         add(lines, 8, "jnp.array(0).block_until_ready()")
         add(lines, 8, "return self._compiled_fn")
+
+    def _emit_forward_serving(self, lines: list[str]) -> None:
+        """Emit the fleet-runner contract for the serving profile.
+
+        ``forward(input_ids, positions, kv_pool, block_tables, context_lens,
+        slot_mapping) -> {'hidden': ..., 'new_kv': ...}`` with the whole step
+        jit-compiled: the functional paged state is a traced argument tuple,
+        never a module attribute, so one compile serves every step of a
+        bucket. Metadata is int32 (jit cannot read host context globals);
+        ``positions`` stays int through the state tuple for exact masking and
+        the graph casts it to float where rope math needs it.
+        """
+        main = self.modules_by_name[self.program.main_module]
+        add = self._add
+        add(lines, 4, "def _forward_serving_state(self, state_tensors, input_ids, positions, kv_pool, block_tables, context_lens, slot_mapping):")
+        add(lines, 8, "old_tensors = self._flat_tensors")
+        add(lines, 8, "self._flat_tensors = state_tensors")
+        add(lines, 8, "try:")
+        add(lines, 12, "if input_ids is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: input_ids')")
+        add(lines, 12, "if positions is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: positions')")
+        add(lines, 12, "if kv_pool is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: kv_pool')")
+        add(lines, 12, "if block_tables is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: block_tables')")
+        add(lines, 12, "if context_lens is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: context_lens')")
+        add(lines, 12, "if slot_mapping is None:")
+        add(lines, 16, "raise ValueError('Missing required serving input: slot_mapping')")
+        add(lines, 12, "input_ids = self._to_jax(input_ids, jnp.int32)")
+        add(lines, 12, "positions = self._to_jax(positions, jnp.int32)")
+        add(lines, 12, "kv_pool = self._to_jax(kv_pool)")
+        add(lines, 12, "block_tables = self._to_jax(block_tables, jnp.int32)")
+        add(lines, 12, "context_lens = self._to_jax(context_lens, jnp.int32)")
+        add(lines, 12, "slot_mapping = self._to_jax(slot_mapping, jnp.int32)")
+        add(lines, 12, "__paged_state = (kv_pool, block_tables, context_lens, slot_mapping, positions)")
+        arg_names: list[str] = []
+        for value in main.inputs:
+            if value.name == "input_ids":
+                arg_names.append("input_ids")
+            elif value.name == "positions":
+                arg_names.append("positions")
+            else:
+                raise ValueError(
+                    "the jax serving contract supports input_ids/positions main "
+                    f"inputs only; main module {main.name!r} also requires {value.name!r}"
+                )
+        call_args = ", ".join([*arg_names, "__paged_state"])
+        add(lines, 12, f"result = self.{self.method_names[main.name]}({call_args})")
+        add(lines, 12, "hidden = result[0]")
+        add(lines, 12, "new_state = result[-1]")
+        add(lines, 12, "return {'hidden': hidden, 'new_kv': new_state[0]}")
+        add(lines, 8, "finally:")
+        add(lines, 12, "self._flat_tensors = old_tensors")
+        add(lines, 4, "")
+        add(lines, 4, "def forward(self, input_ids=None, positions=None, kv_pool=None, block_tables=None, context_lens=None, slot_mapping=None, **inputs):")
+        add(lines, 8, "if self._jit_enabled and self._compiled_serving_fn is None:")
+        add(lines, 12, "self._compiled_serving_fn = jax.jit(self._forward_serving_state)")
+        add(lines, 8, "if self._jit_enabled:")
+        add(lines, 12, "return self._compiled_serving_fn(self._flat_tensors, input_ids, positions, kv_pool, block_tables, context_lens, slot_mapping)")
+        add(lines, 8, "return self._forward_serving_state(self._flat_tensors, input_ids, positions, kv_pool, block_tables, context_lens, slot_mapping)")
+        add(lines, 4, "")
+
+    def _emit_compute_logits(self, lines: list[str]) -> None:
+        """Emit ``compute_logits`` as its own jit'd head call.
+
+        The serving head module is stateless over the pool (no paged state),
+        so its jit boundary is just (params, hidden) -> logits.
+        """
+        add = self._add
+        head_name = self.serving_head_module
+        method = self.method_names[head_name]
+        add(lines, 4, "def _compute_logits_with_state(self, state_tensors, hidden):")
+        add(lines, 8, "old_tensors = self._flat_tensors")
+        add(lines, 8, "self._flat_tensors = state_tensors")
+        add(lines, 8, "try:")
+        add(lines, 12, f"result = self.{method}(hidden)")
+        add(lines, 12, "return result[0]")
+        add(lines, 8, "finally:")
+        add(lines, 12, "self._flat_tensors = old_tensors")
+        add(lines, 4, "")
+        add(lines, 4, "def compute_logits(self, hidden):")
+        add(lines, 8, "if hidden is None:")
+        add(lines, 12, "raise ValueError('Missing required input: hidden')")
+        add(lines, 8, "hidden = self._to_jax(hidden)")
+        add(lines, 8, "if self._jit_enabled and self._compiled_head_fn is None:")
+        add(lines, 12, "self._compiled_head_fn = jax.jit(self._compute_logits_with_state)")
+        add(lines, 8, "if self._jit_enabled:")
+        add(lines, 12, "return self._compiled_head_fn(self._flat_tensors, hidden)")
+        add(lines, 8, f"result = self.{method}(hidden)")
+        add(lines, 8, "return result[0]")
 
     def _emit_generate(self, lines: list[str]) -> None:
         add = self._add
@@ -1655,6 +1876,12 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
         add(lines, 8, "return decoder_input_ids[:, : int(active_decoder_len)]")
 
     def _primitive_expr(self, primitive: str, node: Any, *, local: set[str], symbols_dict: str) -> str:
+        if primitive == "_jax_paged_attention":
+            raise ValueError(
+                "__jax_paged_attention sites are emitted as state-threaded "
+                "statements; a primitive-position occurrence means the emitter's "
+                "statement routing missed this site (emit_profile='serving' required)"
+            )
         args = [self._operand_expr(x, local=local, symbols_dict=symbols_dict) for x in node.inputs]
         attrs = {k: self._operand_expr(v, local=local, symbols_dict=symbols_dict) for k, v in node.attrs.items()}
         if primitive == "embedding":
@@ -2069,7 +2296,18 @@ def emit_model_code_from_graph_ir(
     class_name: str = "AxonJaxModel",
     model_config: dict[str, Any] | None = None,
     profile: bool = False,
+    emit_profile: str = "inference",
 ) -> str:
+    """Emit direct Python/JAX model code from graph IR.
+
+    ``emit_profile="serving"`` first lowers the graph through
+    :func:`lower_graph_for_serving` with the jax paged intrinsic (cache
+    threading stripped, layer index threaded into the paged sites, head split
+    out) and emits the fleet-runner contract — ``forward(input_ids, positions,
+    kv_pool, block_tables, context_lens, slot_mapping) -> {'hidden',
+    'new_kv'}`` plus a jit'd ``compute_logits`` — instead of the standalone
+    decode loop.
+    """
     validate_graph_program(graph)
     unsupported = non_obvious_jax_ops(graph)
     if unsupported:
@@ -2079,7 +2317,29 @@ def emit_model_code_from_graph_ir(
             "Unsupported Graph IR ops:\n"
             f"{table}"
         )
-    emitter = _DirectJaxEmitter(program=graph, class_name=class_name, profile=profile)
+    if emit_profile != "serving" and any(
+        node.op.name == "__jax_paged_attention"
+        for module in graph.modules
+        for node in module.nodes
+    ):
+        raise ValueError(
+            "the program contains __jax_paged_attention sites; emission requires "
+            "emit_profile='serving' (the pairing is enforced by the loader and the "
+            "serving transform rewrites the artifact contract around them)"
+        )
+    serving_head_module: str | None = None
+    if emit_profile == "serving":
+        graph, serving_meta = lower_graph_for_serving(
+            graph, paged_intrinsic="__jax_paged_attention"
+        )
+        serving_head_module = serving_meta[SERVING_HEAD_META_KEY]
+    emitter = _DirectJaxEmitter(
+        program=graph,
+        class_name=class_name,
+        profile=profile,
+        emit_profile=emit_profile,
+        serving_head_module=serving_head_module,
+    )
     body = emitter.emit()
     return "\n".join(
         [
