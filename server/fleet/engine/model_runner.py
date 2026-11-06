@@ -27,7 +27,7 @@ import torch
 from ..config import Config
 from ..layers.sampler import Sampler
 from ..utils.context import get_context, reset_context, set_context
-from .cudagraphs import DecodeGraphCache
+from .cudagraphs import BATCH_BUCKETS, WIDTH_BUCKETS, DecodeGraphCache, _bucket
 from .sequence import Sequence
 
 __all__ = ["ModelRunner"]
@@ -108,6 +108,7 @@ class ModelRunner:
         self.scratch_block: int | None = None
         self.decode_graphs: "DecodeGraphCache | None" = None
         self.allocate_kv_cache()
+        self._init_decode_staging()
         if self.capture_decode:
             self.decode_graphs = DecodeGraphCache(self)
             print(
@@ -250,6 +251,166 @@ class ModelRunner:
             return tensor.to(self.device, non_blocking=self.device.type == "cuda")
         return tensor
 
+    def _init_decode_staging(self) -> None:
+        """Persistent pinned+device staging for the decode step's metadata.
+
+        One flat int64 layout, field-major so every per-field view is
+        contiguous (an interleaved layout would leave slot/context views
+        strided, breaking the kernels' ``ptr + row`` indexing):
+
+            [ ids(max) | pos(max) | slot(max) | lens(max) | bt(max x ws) ]
+
+        Each decode step writes the pinned buffer host-side through numpy
+        views (no per-step tensor allocation) and issues ONE non_blocking
+        upload of the whole buffer; ``prepare_sample`` reuses three
+        persistent parameter buffers and re-uploads only when the ordered
+        per-row parameter tuple changes. ``DecodeGraphCache`` then holds
+        views of the device staging as its statics, so a staged step
+        replays with zero per-step device-side copies. mps/cpu keep the
+        per-field ``_to_device`` path above (pinned staging is a CUDA
+        feature; non_blocking copies are not sound elsewhere).
+        """
+        self.decode_staging = None
+        self.sample_staging = None
+        if self.device.type != "cuda":
+            return
+        config = self.config
+        if self.capture_decode:
+            # The graph statics run full buckets, so the staging must hold
+            # _bucket(max_num_seqs) rows even though the scheduler never
+            # schedules more than max_num_seqs live sequences.
+            max_batch = _bucket(config.max_num_seqs, BATCH_BUCKETS)
+            # Width: one max-length table plus one allocation-ahead block;
+            # with capture, also the widest width bucket the graphs pad to.
+            ws = max(-(-config.max_model_len // self.block_size) + 1, WIDTH_BUCKETS[-1])
+        else:
+            max_batch = config.max_num_seqs
+            ws = -(-config.max_model_len // self.block_size) + 1
+        total = 4 * max_batch + max_batch * ws
+        pin = torch.empty(total, dtype=torch.int64, pin_memory=True)
+        dev = torch.empty(total, dtype=torch.int64, device=self.device)
+        np_pin = pin.numpy()
+        m = max_batch
+        self.decode_staging = {
+            "pin": pin,
+            "dev": dev,
+            "ids": dev[:m],
+            "pos": dev[m:2 * m],
+            "slot": dev[2 * m:3 * m],
+            "lens": dev[3 * m:4 * m],
+            "ids2d": dev[:m].view(m, 1),
+            "pos2d": dev[m:2 * m].view(m, 1),
+            "bt": dev[4 * m:].view(m, ws),
+            "np_ids": np_pin[:m],
+            "np_pos": np_pin[m:2 * m],
+            "np_slot": np_pin[2 * m:3 * m],
+            "np_lens": np_pin[3 * m:4 * m],
+            "np_bt": np_pin[4 * m:].reshape(m, ws),
+            "ws": ws,
+            # Park targets for the graph bucket padding (capture mode only;
+            # the pool reserves one extra physical block for this).
+            "scratch_block": self.scratch_block if self.scratch_block is not None else 0,
+            "scratch_slot": (
+                self.scratch_block * self.block_size if self.scratch_block is not None else 0
+            ),
+        }
+        # Sample parameters: three persistent (pinned, device) pairs keyed
+        # by a per-step signature; see prepare_sample.
+        sample: dict = {"sig": None}
+        for name, dtype in (("t", torch.float32), ("k", torch.int64), ("p", torch.float32)):
+            p = torch.empty(config.max_num_seqs, dtype=dtype, pin_memory=True)
+            sample[f"pin_{name}"] = p
+            sample[f"dev_{name}"] = torch.empty(
+                config.max_num_seqs, dtype=dtype, device=self.device
+            )
+            sample[f"np_{name}"] = p.numpy()
+        self.sample_staging = sample
+        print(
+            f"fleet: decode step staged into one pinned upload "
+            f"(ids/pos/slot/lens/bt, {total * 8 / 1024:.0f} KiB pinned + device, "
+            f"{max_batch} rows x {ws} table columns)"
+        )
+
+    def _stage_decode(self, seqs: list[Sequence]):
+        """Stage one decode step: host-side fill + ONE HtoD upload.
+
+        Same contract as the ``_to_device`` decode path (returns 1-D
+        ``input_ids``/``positions``; the rest rides in the ambient
+        context), but the five metadata fields are written into the
+        pinned staging and uploaded together. The returned tensors are
+        offset-0 views of the device staging, so ``DecodeGraphCache``
+        detects staged steps by data_ptr identity and replays without
+        any per-step copies.
+        """
+        st = self.decode_staging
+        n = len(seqs)
+        input_ids: list[int] = []
+        positions: list[int] = []
+        slot_mapping: list[int] = []
+        context_lens: list[int] = []
+        for seq in seqs:
+            input_ids.append(seq.last_token)
+            positions.append(len(seq) - 1)
+            context_lens.append(len(seq))
+            slot_mapping.append(
+                seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
+            )
+        np_ids = st["np_ids"]
+        np_pos = st["np_pos"]
+        np_slot = st["np_slot"]
+        np_lens = st["np_lens"]
+        np_bt = st["np_bt"]
+        np_ids[:n] = input_ids
+        np_pos[:n] = positions
+        np_slot[:n] = slot_mapping
+        np_lens[:n] = context_lens
+        tables = [seq.block_table for seq in seqs]
+        w_live = max(len(table) for table in tables)
+        if w_live > st["ws"]:
+            raise RuntimeError(
+                f"decode staging sized for {st['ws']} table columns "
+                f"(max_model_len {self.config.max_model_len} / block_size "
+                f"{self.block_size} + 1) but a sequence's block table is "
+                f"{w_live} blocks; this is a staging-sizing contract breach"
+            )
+        if self.capture_decode:
+            # Bucket padding happens host-side: rows beyond the live batch
+            # are parked on the reserved scratch block (the replayed graph
+            # runs the full bucket), and every live row's table is padded
+            # to the width bucket with -1. DecodeGraphCache computes the
+            # identical buckets, so replay needs no device-side padding.
+            b = _bucket(n, BATCH_BUCKETS)
+            w = _bucket(w_live, WIDTH_BUCKETS)
+            for i, table in enumerate(tables):
+                row = np_bt[i]
+                row[:len(table)] = table
+                row[len(table):w] = -1
+            if n < b:
+                np_ids[n:b] = 0
+                np_pos[n:b] = 0
+                np_slot[n:b] = st["scratch_slot"]
+                np_lens[n:b] = 1
+                np_bt[n:b, :w] = st["scratch_block"]
+        else:
+            w = w_live
+            for i, table in enumerate(tables):
+                row = np_bt[i]
+                row[:len(table)] = table
+                row[len(table):w] = -1
+        st["dev"].copy_(st["pin"], non_blocking=True)
+        # The pinned staging is refilled only after this step's tail (the
+        # sampler's .tolist() readback) has synchronized the stream, so
+        # the async upload above always reads settled bytes; the async
+        # token readback must re-establish that ordering with an event.
+        set_context(
+            False, slot_mapping=st["slot"][:n], context_lens=st["lens"][:n],
+            block_tables=st["bt"][:n, :w],
+            # max(context_lens) is already known host-side; carrying it saves
+            # one pipeline sync per layer in the decode kernel.
+            context_lens_max=max(context_lens) if context_lens else 0,
+        )
+        return st["ids"][:n], st["pos"][:n]
+
     def prepare_block_tables(self, seqs: list[Sequence]) -> torch.Tensor:
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
@@ -330,6 +491,8 @@ class ModelRunner:
         return input_ids, positions, sample_rows
 
     def prepare_decode(self, seqs: list[Sequence]):
+        if self.decode_staging is not None:
+            return self._stage_decode(seqs)
         input_ids: list[int] = []
         positions: list[int] = []
         slot_mapping: list[int] = []
@@ -370,6 +533,34 @@ class ModelRunner:
         temperatures = [seq.temperature for seq in seqs]
         top_ks = [seq.top_k or 0 for seq in seqs]
         top_ps = [seq.top_p if seq.top_p is not None else 1.0 for seq in seqs]
+        st = self.sample_staging
+        if st is not None:
+            # The signature is the FULL ordered per-row tuple: batch order
+            # is logits row order, so any composition or reorder change
+            # must re-upload. At a steady decode state the tuple repeats
+            # every step and the device tensors are reused as-is (zero
+            # uploads). Like the decode staging above, the pinned buffers
+            # are only refilled after the previous step's .tolist() tail
+            # synchronized the stream, so the async uploads are ordered.
+            sig = (tuple(temperatures), tuple(top_ks), tuple(top_ps))
+            if sig != st["sig"]:
+                n = len(seqs)
+                st["np_t"][:n] = temperatures
+                st["np_k"][:n] = top_ks
+                st["np_p"][:n] = top_ps
+                st["dev_t"].copy_(st["pin_t"], non_blocking=True)
+                st["dev_k"].copy_(st["pin_k"], non_blocking=True)
+                st["dev_p"].copy_(st["pin_p"], non_blocking=True)
+                st["sig"] = sig
+            return {
+                "temperatures": st["dev_t"][:len(seqs)],
+                "top_ks": st["dev_k"][:len(seqs)],
+                "top_ps": st["dev_p"][:len(seqs)],
+                "all_greedy": all(temperature <= 0.0 for temperature in temperatures),
+                "any_greedy": any(temperature <= 0.0 for temperature in temperatures),
+                "all_topk_disabled": all(top_k <= 0 for top_k in top_ks),
+                "all_topp_disabled": all(top_p >= 1.0 for top_p in top_ps),
+            }
         return {
             "temperatures": self._to_device(temperatures, torch.float32),
             "top_ks": self._to_device(top_ks, torch.int64),

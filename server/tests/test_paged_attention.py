@@ -498,3 +498,63 @@ def test_paged_attention_module_threads_causal_flag() -> None:
     # module returns [B, H, S, D]; the reference is [S, H*D] rows.
     expected = expected.reshape(length, H, D).transpose(0, 1).unsqueeze(0)
     assert torch.allclose(out, expected, atol=1e-5), (out - expected).abs().max()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton decode kernel requires cuda")
+def test_triton_decode_accepts_strided_block_tables() -> None:
+    """The runner stages full-width table rows and slices bucket views.
+
+    A ``[B, wb]`` slice of a ``[B, ws]`` staging tensor (``ws > wb``) is
+    strided but unit-innermost; the Triton decode kernel walks rows by
+    ``stride(0)``, so it must accept the view and read exactly what a
+    contiguous copy of it reads.
+    """
+    from synapse.axon.codegen2_torch.paged_attention import (
+        decode_paged_sdpa,
+        triton_decode_paged_sdpa,
+    )
+
+    blocks, bs, h, h_kv, d = 8, 16, 4, 2, 16
+    gen = torch.Generator().manual_seed(7)
+    k_cache = torch.randn(blocks, bs, h_kv, d, generator=gen).cuda()
+    v_cache = torch.randn(blocks, bs, h_kv, d, generator=gen).cuda()
+    batch = 5
+    lens = torch.tensor([3, 16, 33, 40, 1], dtype=torch.int64, device="cuda")
+    wide = torch.full((batch, 8), -1, dtype=torch.int64, device="cuda")
+    tables = [[0], [1], [2, 3, 4], [5, 6, 7], [0]]
+    for row, table in enumerate(tables):
+        wide[row, : len(table)] = torch.tensor(table, dtype=torch.int64, device="cuda")
+    bt = wide[:, :3]  # [5, 3], strides (8, 1): strided, unit innermost
+    assert not bt.is_contiguous()
+    q = torch.randn(batch, h, d, generator=gen).cuda()
+    common = dict(
+        num_heads=h, num_kv_heads=h_kv, head_dim=d,
+        context_lens=lens, context_lens_max=48,
+    )
+    strided_out = triton_decode_paged_sdpa(q, k_cache, v_cache, block_tables=bt, **common)
+    contiguous_out = triton_decode_paged_sdpa(
+        q, k_cache, v_cache, block_tables=bt.contiguous(), **common
+    )
+    assert torch.equal(strided_out, contiguous_out)
+    composed = decode_paged_sdpa(q, k_cache, v_cache, block_tables=bt, **common)
+    assert torch.allclose(strided_out, composed, atol=1e-4), (
+        strided_out - composed
+    ).abs().max()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton decode kernel requires cuda")
+def test_triton_decode_rejects_non_unit_innermost_block_tables() -> None:
+    from synapse.axon.codegen2_torch.paged_attention import triton_decode_paged_sdpa
+
+    blocks, bs, h_kv, d = 4, 16, 2, 16
+    k_cache = torch.zeros(blocks, bs, h_kv, d, device="cuda")
+    v_cache = torch.zeros_like(k_cache)
+    q = torch.zeros(3, 2, d, device="cuda")
+    lens = torch.ones(3, dtype=torch.int64, device="cuda")
+    strided = torch.zeros(3, 6, 3, dtype=torch.int64, device="cuda")[:, :, 0]
+    assert strided.stride(-1) != 1
+    with pytest.raises(ValueError, match="unit innermost"):
+        triton_decode_paged_sdpa(
+            q, k_cache, v_cache, num_heads=2, num_kv_heads=h_kv, head_dim=d,
+            context_lens=lens, block_tables=strided,
+        )

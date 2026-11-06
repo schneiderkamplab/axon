@@ -747,7 +747,10 @@ def triton_decode_paged_sdpa(
     ``kv_kernel=torch``; sm80+ bf16 support is a possible follow-up).
     ``head_dim`` must be a power of two in ``[16, 256]`` (a ``tl.arange``
     extent); ``kvcache_block_size`` must be a multiple of 16 (the kernel
-    walks blocks in 16/32-slot chunks). ``context_lens_max`` is accepted for
+    walks blocks in 16/32-slot chunks). ``block_tables`` may be a strided
+    view (unit innermost stride) whose rows are wider than the live table —
+    the runner stages full-width rows — every other operand must be
+    contiguous. ``context_lens_max`` is accepted for
     contract parity and validated against the table width like the Metal
     kernel, but the kernel itself never consults it — its per-row loop bound
     is the live ``context_len``.
@@ -804,10 +807,19 @@ def triton_decode_paged_sdpa(
         )
     for name, tensor in (
         ("q", q), ("k_cache", k_cache), ("v_cache", v_cache),
-        ("block_tables", block_tables), ("context_lens", context_lens),
+        ("context_lens", context_lens),
     ):
         if not tensor.is_contiguous():
             raise ValueError(f"triton_decode_paged_sdpa requires contiguous {name}")
+    # block_tables may be a strided view whose rows are wider than the
+    # table itself (the runner stages full-width rows and slices a bucket
+    # view); the kernel walks rows by stride(0), so only the innermost
+    # stride must be unit.
+    if block_tables.stride(-1) != 1:
+        raise ValueError(
+            "triton_decode_paged_sdpa requires a unit innermost "
+            f"block_tables stride; got {block_tables.stride(-1)}"
+        )
     batch = q.shape[0]
     max_blocks = block_tables.shape[1]
     if context_lens_max is not None:

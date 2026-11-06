@@ -8,8 +8,15 @@
 # 2.8x end-to-end solo, larger under load.
 #
 # The capture is possible because every per-step dynamic is a device tensor:
-# input_ids/positions/slot_mapping/context_lens/block_tables are copied into
-# static buffers before each replay, and the paged decode mask
+# input_ids/positions/slot_mapping/context_lens/block_tables live in fixed
+# static buffers that hold the step's values at replay time. On CUDA the
+# runner stages them in ONE persistent pinned buffer and uploads it with a
+# single non_blocking copy; the statics are then VIEWS of that device
+# staging (matched by data_ptr identity), so a staged step replays with
+# zero per-step device-side copies — the bucket padding was already written
+# host-side. Tensors from outside the staging (foreign callers) fall back
+# to per-field copies into the statics before replay. In both cases the
+# paged decode mask
 # (``k_index < lens``) tolerates an over-max ``context_lens_max`` — so the
 # host-side scalar is BAKED at capture time to the bucket bound while real
 # per-row lengths stay live in the ``context_lens`` tensor. Extra gathered
@@ -24,7 +31,8 @@
 # disables it permanently for the process (loud, one line) and the engine
 # degrades to the eager path it shipped with.
 #
-# Padding semantics:
+# Padding semantics (written HOST-side into the runner's pinned staging for
+# staged steps; device-side into the statics for foreign callers):
 # - batch padding: rows ``B_real..B_bucket`` point at ONE reserved scratch
 #   block (the pool carries one extra physical block the block manager
 #   never allocates). Their slot_mapping writes land in the scratch block,
@@ -71,6 +79,11 @@ class DecodeGraphCache:
         self.block_size = runner.block_size
         self.scratch_block = runner.scratch_block
         self.scratch_slot = self.scratch_block * self.block_size
+        # The runner's pinned+device decode staging (cuda), or None. When
+        # present, the per-step statics are VIEWS of its device regions:
+        # the runner writes this step's values (and the bucket padding)
+        # host-side and uploads once, so replay needs no per-step copies.
+        self.staging = runner.decode_staging
         self.max_graphs = max_graphs
         self._graphs: dict[tuple[int, int], dict] = {}
         self._order: list[tuple[int, int]] = []
@@ -118,20 +131,32 @@ class DecodeGraphCache:
             entry = self._capture(b, wb, input_ids, positions, ctx)
         s = entry
 
-        s["ids"][:b_real].copy_(input_ids)
-        s["pos"][:b_real].copy_(positions)
-        s["slot"][:b_real].copy_(ctx.slot_mapping)
-        s["lens"][:b_real].copy_(ctx.context_lens)
-        s["bt"][:b_real, :w].copy_(ctx.block_tables)
-        if w < wb:
-            s["bt"][:b_real, w:] = -1
-        if b_real < b:
-            # rows beyond the live batch stay parked on the scratch block
-            s["ids"][b_real:] = 0
-            s["pos"][b_real:] = 0
-            s["slot"][b_real:] = self.scratch_slot
-            s["lens"][b_real:] = 1
-            s["bt"][b_real:] = self.scratch_block
+        if not (
+            input_ids.data_ptr() == s["ids"].data_ptr()
+            and positions.data_ptr() == s["pos"].data_ptr()
+            and ctx.slot_mapping.data_ptr() == s["slot"].data_ptr()
+            and ctx.context_lens.data_ptr() == s["lens"].data_ptr()
+            and ctx.block_tables.data_ptr() == s["bt"].data_ptr()
+        ):
+            # Foreign caller (tensors outside the runner's staging): copy
+            # the step's values into the statics, padding exactly as
+            # capture did. Staged steps skip this entirely: the statics
+            # ARE the staging regions and the runner's single HtoD upload
+            # has already settled the step's values on this stream.
+            s["ids"][:b_real].copy_(input_ids)
+            s["pos"][:b_real].copy_(positions)
+            s["slot"][:b_real].copy_(ctx.slot_mapping)
+            s["lens"][:b_real].copy_(ctx.context_lens)
+            s["bt"][:b_real, :w].copy_(ctx.block_tables)
+            if w < wb:
+                s["bt"][:b_real, w:] = -1
+            if b_real < b:
+                # rows beyond the live batch stay parked on the scratch block
+                s["ids"][b_real:] = 0
+                s["pos"][b_real:] = 0
+                s["slot"][b_real:] = self.scratch_slot
+                s["lens"][b_real:] = 1
+                s["bt"][b_real:] = self.scratch_block
         s["graph"].replay()
         return s["logits"][:b_real]
 
@@ -142,20 +167,42 @@ class DecodeGraphCache:
         w_real = ctx.block_tables.shape[1]
         device = ctx.block_tables.device
         ctx_bound = wb * self.block_size
-        s = {
-            "ids": torch.zeros((b, 1), dtype=torch.int64, device=device),
-            "pos": torch.zeros((b, 1), dtype=torch.int64, device=device),
-            "slot": torch.full((b,), self.scratch_slot, dtype=torch.int64, device=device),
-            "lens": torch.ones((b,), dtype=torch.int64, device=device),
-            "bt": torch.full((b, wb), self.scratch_block, dtype=torch.int64, device=device),
-            "graph": None,
-        }
-        s["ids"][:b_real].copy_(input_ids)
-        s["pos"][:b_real].copy_(positions)
-        s["slot"][:b_real].copy_(ctx.slot_mapping)
-        s["lens"][:b_real].copy_(ctx.context_lens)
-        s["bt"][:b_real, :w_real].copy_(ctx.block_tables)
-        s["bt"][:b_real, w_real:] = -1
+        st = self.staging
+        if st is not None and (
+            input_ids.data_ptr() == st["ids2d"].data_ptr()
+            and positions.data_ptr() == st["pos2d"].data_ptr()
+            and ctx.slot_mapping.data_ptr() == st["slot"].data_ptr()
+            and ctx.context_lens.data_ptr() == st["lens"].data_ptr()
+            and ctx.block_tables.data_ptr() == st["bt"].data_ptr()
+        ):
+            # Statics ARE the runner's staging regions: the host has
+            # already written this step's values, parked rows
+            # b_real..b on the scratch block, and the -1 width tails.
+            # The graph reads staging in place on every replay; staging
+            # outlives every graph (runner-owned), so eviction is safe.
+            s = {
+                "ids": st["ids2d"][:b],
+                "pos": st["pos2d"][:b],
+                "slot": st["slot"][:b],
+                "lens": st["lens"][:b],
+                "bt": st["bt"][:b, :wb],
+                "graph": None,
+            }
+        else:
+            s = {
+                "ids": torch.zeros((b, 1), dtype=torch.int64, device=device),
+                "pos": torch.zeros((b, 1), dtype=torch.int64, device=device),
+                "slot": torch.full((b,), self.scratch_slot, dtype=torch.int64, device=device),
+                "lens": torch.ones((b,), dtype=torch.int64, device=device),
+                "bt": torch.full((b, wb), self.scratch_block, dtype=torch.int64, device=device),
+                "graph": None,
+            }
+            s["ids"][:b_real].copy_(input_ids)
+            s["pos"][:b_real].copy_(positions)
+            s["slot"][:b_real].copy_(ctx.slot_mapping)
+            s["lens"][:b_real].copy_(ctx.context_lens)
+            s["bt"][:b_real, :w_real].copy_(ctx.block_tables)
+            s["bt"][:b_real, w_real:] = -1
 
         with torch.inference_mode():
             set_context(False, slot_mapping=s["slot"], context_lens=s["lens"],
