@@ -5035,10 +5035,14 @@ class _DirectTorchEmitter:
                 symbols_dict=symbols_dict,
             )
             return
-        if op == self.PAGED_INTRINSIC_OP:
+        if op == self.PAGED_INTRINSIC_OP and module_name in self._paged_state_modules:
             # The paged primitive is a statement, not an expression: it
             # consumes the threaded engine state (pool + paged metadata) and
-            # returns (attended, rebound_state).
+            # returns (attended, rebound_state). Only state-threading
+            # emitters take this form — the torch serving kernel is
+            # context-driven (pool views bound as attributes, metadata via
+            # get_context()) and falls through to the primitive-expression
+            # form below.
             if len(node.outputs) != 1:
                 raise ValueError(f"{op} site must have exactly one output")
             args = [self._operand_expr(x, local=local, symbols_dict=symbols_dict) for x in node.inputs]
