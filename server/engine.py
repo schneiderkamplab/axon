@@ -141,7 +141,7 @@ class Session:
                 checkpoint_dir=checkpoint_dir,
                 dtype=dtype or "float32",
             )
-            return cls(JaxBackend(model), tokenizer)
+            return cls(JaxBackend(model, warm_compile=warm_compile), tokenizer)
         raise ValueError(
             f"Unknown backend {backend!r}: expected 'mlx', 'torch' or 'jax'"
         )

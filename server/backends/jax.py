@@ -14,6 +14,7 @@ padding). Correctness is unaffected; serving throughput is a later milestone
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from .protocol import extract_cache, extract_logits, last_logits
@@ -24,8 +25,48 @@ __all__ = ["JaxBackend"]
 class JaxBackend:
     """Drives a generated JAX model: jax id arrays, dict/tuple results."""
 
-    def __init__(self, model: Any) -> None:
+    def __init__(
+        self,
+        model: Any,
+        *,
+        warm_compile: bool = True,
+        max_kv_length: int = 64,
+    ) -> None:
         self.model = model
+        if warm_compile:
+            self._warm_compile(int(max_kv_length))
+
+    def _warm_compile(self, max_kv_length: int) -> None:
+        """Drive the public ``forward()`` across decode cache lengths so the
+        first served request never pays an XLA compile.
+
+        The generated model jits per input shape: every distinct KV length
+        compiles once (~2 s host-side) before its first replay (~5 ms). The
+        model's own ``compile(max_kv_length)`` pre-warms only the no-cache
+        wrapper (``_compiled_fn``), while a cached decode goes through a
+        second wrapper (``_compiled_cached_fn``) — so this warmup drives
+        ``forward()`` itself, which populates the wrapper the serving path
+        actually uses. The cost is linear in ``max_kv_length`` (one compile
+        each), hence the small default; the real fix is padded fixed-size KV
+        buffers in the emitter (one compiled decode shape), not a longer
+        warmup. Requests beyond the warmed range still work — their length
+        just compiles on first hit.
+        """
+        import jax.numpy as jnp
+
+        started = time.perf_counter()
+        ids = jnp.zeros((1, 1), dtype=jnp.int32)
+        kv = None
+        for _length in range(max_kv_length):
+            result = self.forward(ids, past_kv=kv, use_cache=True)
+            kv = self.extract_cache(result, kv)
+            if kv is None:
+                break
+        jnp.zeros(1).block_until_ready()
+        print(
+            f"jax-backend: warm compile finished in {time.perf_counter() - started:.1f}s "
+            f"(decode cache lengths 1..{max_kv_length})"
+        )
 
     def ids_2d(self, ids: list[int] | list[list[int]]) -> Any:
         import jax.numpy as jnp

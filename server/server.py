@@ -423,6 +423,7 @@ def serve(
     axon_path: Path | str,
     *,
     engine: str = "session",
+    backend: str | None = None,
     checkpoint_dir: Path | str | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
@@ -451,8 +452,11 @@ def serve(
     artifact. ``dtype`` resolution is per engine: MLX session float16, torch
     paths float32 (CPU-safe) unless given explicitly. ``device`` places the
     fleet engine's torch model (default cpu); the session engine selects its
-    backend — and with it the device — implicitly, so an explicit device
-    there is rejected rather than silently ignored. ``max_model_len`` /
+    backend — and with it the device — implicitly (``--backend`` overrides the
+    adapter: mlx, torch or jax), and for the torch session backend
+    ``--device`` places the model (default cpu). An explicit device elsewhere
+    in the session engine is rejected rather than silently ignored.
+    ``max_model_len`` /
     ``max_num_seqs`` / ``num_kvcache_blocks`` / ``pool_memory_fraction`` /
     ``kv_kernel`` / ``norm_kernel`` / ``backend_intrinsics`` are fleet-only;
     left unset the pool sizes itself from the device's recommended memory
@@ -461,6 +465,12 @@ def serve(
     ``norm_kernel`` / ``act_kernel`` / ``cache_kernel`` /
     ``backend_intrinsics`` are fleet-only;
     """
+    if backend is not None and engine != "session":
+        raise ValueError(
+            "--backend applies to the session engine; the fleet engine compiles "
+            "the torch serving artifact and the encoder engine the torch "
+            "encoder artifact"
+        )
     if engine == "fleet":
         session: _AnySession = _fleet_session(
             Path(axon_path),
@@ -510,10 +520,11 @@ def serve(
             max_batch_wait_ms=max_batch_wait_ms,
         )
     elif engine == "session":
-        if device is not None:
+        if device is not None and (backend or "mlx") != "torch":
             raise ValueError(
-                "--device applies to the fleet engine; the session engine picks "
-                "its backend (and device) implicitly"
+                "--device applies to the fleet engine (or the torch session "
+                "backend); the session engine otherwise picks its backend "
+                "and device implicitly"
             )
         fleet_only = (
             max_model_len is not None or max_num_seqs is not None
@@ -532,9 +543,11 @@ def serve(
         session = Session.from_axon(
             axon_path,
             checkpoint_dir=checkpoint_dir,
+            backend=backend or "mlx",
             dtype=dtype,
             emit_profile="inference",
             warm_compile=warm_compile,
+            device=device or "cpu",
         )
     else:
         raise ValueError(
@@ -576,7 +589,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-concurrency", type=int, default=2)
-    parser.add_argument("--dtype", default=None, help="float16 on MLX, float32 on torch by default")
+    parser.add_argument("--dtype", default=None, help="float16 on MLX, float32 on torch and jax by default")
+    parser.add_argument("--backend", choices=("mlx", "torch", "jax"), default=None, help="session engine: adapter/backend to compile and serve (default mlx; the backend choice happens at compilation — each backend lowers and emits its own artifact). Fleet/encoder always compile the torch serving artifact")
     parser.add_argument("--device", default=None, help="torch device for the fleet engine (default cpu)")
     parser.add_argument("--max-model-len", type=int, default=None, help="fleet: maximum sequence length (default: 4096, capped by the checkpoint)")
     parser.add_argument("--max-num-seqs", type=int, default=None, help="fleet: maximum concurrent sequences in the engine (default 512)")
@@ -596,6 +610,7 @@ def main(argv: list[str] | None = None) -> None:
     serve(
         args.axon,
         engine=args.engine,
+        backend=args.backend,
         checkpoint_dir=args.checkpoint,
         host=args.host,
         port=args.port,
