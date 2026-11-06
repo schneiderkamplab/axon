@@ -241,7 +241,13 @@ def _jax_path_pattern_regex(pattern: str) -> Any:
         if name in used:
             pieces.append(f"(?P={name})")
         else:
-            pieces.append(f"(?P<{name}>[^.]+)")
+            # Same contract as the torch emitter's _path_pattern_regex:
+            # ``__``-prefixed placeholders are scope templates whose values
+            # span several dot-separated segments, so they match non-greedily
+            # up to the next literal part; plain placeholders name a single
+            # path segment and stay tight.
+            group = ".+?" if name.startswith("__") else "[^.]+"
+            pieces.append(f"(?P<{name}>{group})")
             used.add(name)
         cursor = match.end()
     pieces.append(re.escape(pattern[cursor:]))
@@ -2084,7 +2090,11 @@ def emit_model_code_from_graph_ir(
             "import jax.numpy as jnp",
             "from jax import nn",
             "from safetensors import safe_open",
-            "from synapse.axon.codegen2_jax.core import _jax_materialize_packed_parameters",
+            "from synapse.axon.codegen2_jax.core import (",
+            "    _jax_format_path_pattern,",
+            "    _jax_materialize_packed_parameters,",
+            "    _jax_path_pattern_regex,",
+            ")",
             "from synapse.axon.codegen2_common import (",
             "    compose_path as _common_compose_path,",
             "    config_value as _common_config_value,",
