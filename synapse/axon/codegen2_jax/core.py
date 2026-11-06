@@ -1292,24 +1292,31 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
             add(lines, 8, "num_heads = q.shape[1]")
             add(lines, 8, "num_kv_heads = k.shape[1]")
             add(lines, 8, "head_dim = q.shape[3]")
-            add(lines, 8, "k_layer = kv_pool[0, layer_idx]")
-            add(lines, 8, "v_layer = kv_pool[1, layer_idx]")
+            add(lines, 8, "blocks = kv_pool.shape[2]")
+            add(lines, 8, "block_size = kv_pool.shape[3]")
+            # Flat token-slot view of the pool: slot_mapping values are GLOBAL
+            # flat slot indices (block * block_size + offset), so both the
+            # store and the gather run against this view directly. Scattering
+            # a layer plane and writing it back (the obvious per-layer shape)
+            # materializes pool-sized temps — three live pool copies on an
+            # 11 GiB GPU — while the flat form keeps at most two (the input
+            # is donated, so the final output can alias it).
+            add(lines, 8, "flat = kv_pool.reshape((2, kv_pool.shape[1], blocks * block_size, num_kv_heads, head_dim))")
             # Store: fresh rows scatter into the pool at slot_mapping.
+            add(lines, 8, "slots = slot_mapping.reshape(batch * seq_len).astype(jnp.int32)")
             add(lines, 8, "k_rows = jnp.transpose(k, (0, 2, 1, 3)).reshape(batch * seq_len, num_kv_heads, head_dim).astype(kv_pool.dtype)")
             add(lines, 8, "v_rows = jnp.transpose(v, (0, 2, 1, 3)).reshape(batch * seq_len, num_kv_heads, head_dim).astype(kv_pool.dtype)")
-            add(lines, 8, "slots = slot_mapping.reshape(batch * seq_len).astype(jnp.int32)")
-            add(lines, 8, "k_flat = k_layer.reshape(-1, num_kv_heads, head_dim)")
-            add(lines, 8, "v_flat = v_layer.reshape(-1, num_kv_heads, head_dim)")
-            add(lines, 8, "k_layer = k_flat.at[slots].set(k_rows).reshape(k_layer.shape)")
-            add(lines, 8, "v_layer = v_flat.at[slots].set(v_rows).reshape(v_layer.shape)")
-            add(lines, 8, "new_pool = kv_pool.at[0, layer_idx].set(k_layer).at[1, layer_idx].set(v_layer)")
-            # Gather K/V through the block tables; padded -1 entries clamp to
-            # block 0 and are masked out by context_lens.
+            add(lines, 8, "flat = flat.at[0, layer_idx, slots].set(k_rows).at[1, layer_idx, slots].set(v_rows)")
+            new_pool_expr = "flat.reshape(kv_pool.shape)"
+            # Gather K/V through the block tables straight out of the updated
+            # pool (flat slot indices; no pool-sized intermediate). Padded -1
+            # entries clamp to block 0 and are masked out by context_lens.
             add(lines, 8, "table_width = block_tables.shape[1]")
-            add(lines, 8, "total_keys = table_width * kv_pool.shape[3]")
+            add(lines, 8, "total_keys = table_width * block_size")
             add(lines, 8, "bt = jnp.maximum(block_tables, 0)")
-            add(lines, 8, "K = jnp.transpose(k_layer[bt].reshape(batch, total_keys, num_kv_heads, head_dim), (0, 2, 1, 3))")
-            add(lines, 8, "V = jnp.transpose(v_layer[bt].reshape(batch, total_keys, num_kv_heads, head_dim), (0, 2, 1, 3))")
+            add(lines, 8, "flat_keys = (bt[:, :, None] * block_size + jnp.arange(block_size, dtype=jnp.int32)[None, None, :]).reshape(batch, total_keys)")
+            add(lines, 8, "K = jnp.transpose(flat[0, layer_idx, flat_keys], (0, 2, 1, 3))")
+            add(lines, 8, "V = jnp.transpose(flat[1, layer_idx, flat_keys], (0, 2, 1, 3))")
             # GQA: repeat KV heads up to the query head count.
             add(lines, 8, "group = num_heads // num_kv_heads")
             add(lines, 8, "if group > 1:")
@@ -1324,7 +1331,7 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
             add(lines, 8, "scores = jnp.where(keep[:, None, :, :], scores, jnp.asarray(-jnp.inf, dtype=jnp.float32))")
             add(lines, 8, "probs = jax.nn.softmax(scores, axis=-1)")
             add(lines, 8, "out = jnp.matmul(probs, V.astype(jnp.float32)).astype(v.dtype)")
-            add(lines, 8, "return out, (new_pool, block_tables, context_lens, slot_mapping, positions)")
+            add(lines, 8, f"return out, ({new_pool_expr}, block_tables, context_lens, slot_mapping, positions)")
             add(lines, 4, "")
 
     def _emit_load_state_dict(self, lines: list[str]) -> None:
