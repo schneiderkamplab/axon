@@ -102,7 +102,10 @@ def _default_graph_backend_intrinsics(
     if axon_backend == "codegen2-mlx":
         return "codegen2-mlx:__mlx_sdpa,__mlx_rope"
     if axon_backend == "codegen2-jax":
-        return "codegen2-jax:__jax_sdpa,__jax_rope"
+        # __jax_rope is declared but unimplemented (rope lowers generically
+        # and is parity-tested); requesting it would make every loader-level
+        # compile reject the spec.
+        return "codegen2-jax:__jax_sdpa"
     return None
 
 

@@ -18,11 +18,19 @@ from typing import Any
 
 from ..config import Config
 from ..sampling_params import SamplingParams
+from .jax_model_runner import JaxModelRunner
 from .model_runner import ModelRunner
 from .scheduler import Scheduler
 from .sequence import Sequence
 
 __all__ = ["LLMEngine"]
+
+# Runner factories per backend. The torch runner stays the default; the jax
+# runner serves codegen2-jax serving artifacts over the same scheduler seam.
+_RUNNER_BACKENDS: dict[str, Any] = {
+    "torch": ModelRunner,
+    "jax": JaxModelRunner,
+}
 
 
 class LLMEngine:
@@ -33,8 +41,18 @@ class LLMEngine:
         *,
         model_config: dict[str, Any],
         tokenizer: Any | None = None,
+        backend: str = "torch",
         **config_kwargs: Any,
     ) -> None:
+        # ``backend`` is a named parameter on purpose: FleetSession forwards
+        # **config_kwargs into Config, and a backend choice is a runtime/
+        # loader fact, not a Config field — letting it ride along would
+        # silently change Config's contract.
+        if backend not in _RUNNER_BACKENDS:
+            raise ValueError(
+                f"unknown fleet backend {backend!r}; expected one of "
+                f"{sorted(_RUNNER_BACKENDS)}"
+            )
         config = Config(model_config, **config_kwargs)
         # The artifact must declare its prefill masking mode: the paged kernel
         # bakes causality from it, and the scheduler's chunking/prefix-cache
@@ -57,7 +75,19 @@ class LLMEngine:
             )
         Sequence.block_size = config.kvcache_block_size
         self.config = config
-        self.model_runner = ModelRunner(config, model)
+        if backend == "jax" and config.pipelined_scheduler:
+            raise ValueError(
+                "backend='jax' does not support the pipelined decode scheduler: "
+                "the pipelined booking path is written against the torch "
+                "runner's staging/CUDA-graph seam. Drop --pipelined-scheduler "
+                "for the jax fleet."
+            )
+        self.backend = backend
+        self.model_runner = _RUNNER_BACKENDS[backend](config, model)
+        if backend == "jax":
+            # Compile the decode buckets up front (each is a multi-second XLA
+            # compile that would otherwise land inside the first requests).
+            self.model_runner.warmup_decode_buckets()
         self.tokenizer = tokenizer
         if config.eos == -1 and tokenizer is not None:
             config.eos = getattr(tokenizer, "eos_token_id", -1)

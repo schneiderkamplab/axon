@@ -335,34 +335,65 @@ def _fleet_session(
     enforce_eager: bool | None = None,
     pipelined_scheduler: bool | None = None,
     backend_intrinsics: str | None = None,
+    backend: str = "torch",
 ) -> "FleetSession":
     """Build the continuous-batching engine over a serving-profile artifact."""
     from .engine import Session as _Session
     from .fleet.session import FleetSession
     from .loading import (
+        JAX_PAGED_INTRINSICS,
         TORCH_PAGED_INTRINSICS,
         default_checkpoint_dir,
+        load_jax_model,
         load_model_config,
         load_torch_model,
     )
 
+    if backend not in ("torch", "jax"):
+        raise ValueError(
+            f"unknown fleet backend {backend!r}; expected 'torch' or 'jax'"
+        )
+    if backend == "jax" and any(
+        value is not None
+        for value in (kv_kernel, norm_kernel, act_kernel, cache_kernel, enforce_eager, pipelined_scheduler)
+    ):
+        raise ValueError(
+            "backend='jax' accepts no torch-specific fleet options "
+            "(--kv-kernel/--norm-kernel/--act-kernel/--cache-kernel/"
+            "--enforce-eager/--pipelined-scheduler are torch runner seams); "
+            "the jax runner has no counterpart yet and silently ignoring "
+            "them is not an option"
+        )
     path = Path(axon_path)
     checkpoint = (
         Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
     )
     target_device = device or "cpu"
-    model = load_torch_model(
-        path,
-        checkpoint_dir=checkpoint,
-        dtype=dtype or "float32",
-        emit_profile="serving",
-        # The serving profile always requires the paged-attention intrinsic;
-        # ``backend_intrinsics`` (e.g. "codegen2-torch:*,__torch_paged_attention")
-        # adds the opt-in fused fast paths on top. None keeps the historical
-        # paged-only spec.
-        backend_intrinsics=backend_intrinsics or TORCH_PAGED_INTRINSICS,
-        device=target_device,
-    )
+    if backend == "jax":
+        model = load_jax_model(
+            path,
+            checkpoint_dir=checkpoint,
+            dtype=dtype or "float32",
+            emit_profile="serving",
+            # The serving profile always requires the jax paged-attention
+            # intrinsic (the loader enforces the pairing in both directions);
+            # None keeps the paged-only spec.
+            backend_intrinsics=backend_intrinsics or JAX_PAGED_INTRINSICS,
+            param_devices=(target_device,) if target_device != "cpu" else None,
+        )
+    else:
+        model = load_torch_model(
+            path,
+            checkpoint_dir=checkpoint,
+            dtype=dtype or "float32",
+            emit_profile="serving",
+            # The serving profile always requires the paged-attention intrinsic;
+            # ``backend_intrinsics`` (e.g. "codegen2-torch:*,__torch_paged_attention")
+            # adds the opt-in fused fast paths on top. None keeps the historical
+            # paged-only spec.
+            backend_intrinsics=backend_intrinsics or TORCH_PAGED_INTRINSICS,
+            device=target_device,
+        )
     model_config = load_model_config(checkpoint)
     # Same tokenizer path as the Session shim (one loader, one contract).
     tokenizer = _Session._load_tokenizer(None, checkpoint, path)
@@ -388,7 +419,12 @@ def _fleet_session(
     if pipelined_scheduler is not None:
         sizing["pipelined_scheduler"] = pipelined_scheduler
     return FleetSession(
-        model, model_config=model_config, tokenizer=tokenizer, device=target_device, **sizing
+        model,
+        model_config=model_config,
+        tokenizer=tokenizer,
+        device=target_device,
+        backend=backend,
+        **sizing,
     )
 
 
@@ -450,10 +486,11 @@ def serve(
     ``engine="session"`` builds the per-request Session shim; ``engine="fleet"``
     builds the continuous-batching FleetSession over the paged serving
     artifact. ``dtype`` resolution is per engine: MLX session float16, torch
-    paths float32 (CPU-safe) unless given explicitly. ``device`` places the
-    fleet engine's torch model (default cpu); the session engine selects its
-    backend — and with it the device — implicitly (``--backend`` overrides the
-    adapter: mlx, torch or jax), and for the torch session backend
+    and jax paths float32 (CPU-safe) unless given explicitly. ``device``
+    places the fleet engine's model (default cpu; for the jax fleet it picks
+    the jax parameter device); the session engine selects its backend — and
+    with it the device — implicitly (``--backend`` overrides the adapter: mlx,
+    torch or jax), and for the torch session backend
     ``--device`` places the model (default cpu). An explicit device elsewhere
     in the session engine is rejected rather than silently ignored.
     ``max_model_len`` /
@@ -461,15 +498,21 @@ def serve(
     ``kv_kernel`` / ``norm_kernel`` / ``backend_intrinsics`` are fleet-only;
     left unset the pool sizes itself from the device's recommended memory
     minus the resident weights and decode runs the composed torch attention
-    path over the eager fused-norm decomposition. ``kv_kernel`` /
+    path over the eager fused-norm decomposition. ``--backend jax`` (fleet)
+    compiles the jax serving artifact (paged attention over a functional
+    pool, jit'd decode buckets) and runs the JaxModelRunner; the torch-only
+    kernel/scheduler options are rejected with it. ``kv_kernel`` /
     ``norm_kernel`` / ``act_kernel`` / ``cache_kernel`` /
     ``backend_intrinsics`` are fleet-only;
     """
-    if backend is not None and engine != "session":
+    if backend is not None and engine == "encoder":
         raise ValueError(
-            "--backend applies to the session engine; the fleet engine compiles "
-            "the torch serving artifact and the encoder engine the torch "
-            "encoder artifact"
+            "--backend applies to the session and fleet engines; the encoder "
+            "engine compiles the torch encoder artifact"
+        )
+    if engine == "fleet" and backend not in (None, "torch", "jax"):
+        raise ValueError(
+            f"fleet backend must be 'torch' or 'jax', got {backend!r}"
         )
     if engine == "fleet":
         session: _AnySession = _fleet_session(
@@ -488,6 +531,7 @@ def serve(
             enforce_eager=enforce_eager,
             pipelined_scheduler=pipelined_scheduler,
             backend_intrinsics=backend_intrinsics,
+            backend=backend or "torch",
         )
         if warm_compile:
             # Same build-time contract as the session engine's warm_compile:
@@ -590,8 +634,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-concurrency", type=int, default=2)
     parser.add_argument("--dtype", default=None, help="float16 on MLX, float32 on torch and jax by default")
-    parser.add_argument("--backend", choices=("mlx", "torch", "jax"), default=None, help="session engine: adapter/backend to compile and serve (default mlx; the backend choice happens at compilation — each backend lowers and emits its own artifact). Fleet/encoder always compile the torch serving artifact")
-    parser.add_argument("--device", default=None, help="torch device for the fleet engine (default cpu)")
+    parser.add_argument("--backend", choices=("mlx", "torch", "jax"), default=None, help="session engine: adapter/backend to compile and serve (default mlx; the backend choice happens at compilation — each backend lowers and emits its own artifact). fleet engine: model backend (default torch; 'jax' compiles the jax serving artifact — paged attention over a functional pool — and runs the JaxModelRunner; torch-only options like --kv-kernel/--enforce-eager are rejected with it). Encoder always compiles the torch encoder artifact")
+    parser.add_argument("--device", default=None, help="fleet model placement (default cpu; for --backend jax this is the jax parameter device, e.g. cuda:0)")
     parser.add_argument("--max-model-len", type=int, default=None, help="fleet: maximum sequence length (default: 4096, capped by the checkpoint)")
     parser.add_argument("--max-num-seqs", type=int, default=None, help="fleet: maximum concurrent sequences in the engine (default 512)")
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
@@ -602,7 +646,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cache-kernel", choices=["torch", "triton"], default=None, help="fleet: K/V store stage for the paged pool (default torch = eager advanced-index put; triton = one fused Triton scatter per layer writing K and V, cuda + fp16/f32 pools + int64 slot mappings only)")
     parser.add_argument("--enforce-eager", action="store_true", help="fleet: disable decode-step CUDA-graph capture (eager decode path)")
     parser.add_argument("--pipelined-scheduler", action="store_true", help="fleet: pipelined decode scheduling — the engine keeps one decode step in flight and books the next while it runs (async token readback on cuda; removes the per-step sync stall and post-sync scheduler cost from the critical path)")
-    parser.add_argument("--intrinsics", default=None, help="fleet: graph backend intrinsics spec for the serving compile (default: codegen2-torch:__torch_paged_attention only; e.g. 'codegen2-torch:*,-__torch_sdpa,__torch_paged_attention' grants the default fused fast paths minus a conflicting one plus the paged kernel; '*' = defaults, '-name' = exclude, names may carry the __torch_ prefix or not)")
+    parser.add_argument("--intrinsics", default=None, help="fleet: graph backend intrinsics spec for the serving compile (torch backend default: codegen2-torch:__torch_paged_attention only, e.g. 'codegen2-torch:*,-__torch_sdpa,__torch_paged_attention' grants the default fused fast paths minus a conflicting one plus the paged kernel; jax backend default: codegen2-jax:__jax_paged_attention only; '*' = defaults, '-name' = exclude, names may carry the __torch_/__jax_ prefix or not)")
     parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
     parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")
     parser.add_argument("--no-warm-compile", action="store_true")
