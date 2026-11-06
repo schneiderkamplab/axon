@@ -70,3 +70,21 @@ def test_jax_loader_loads_qwen3_and_forwards() -> None:
     assert logits.shape[:2] == (1, 4)
     kv = result["new_kv"]
     assert len(kv) > 0  # per-layer cache entries
+
+
+def test_session_runs_over_jax_backend() -> None:
+    """The Session decode loop is backend-agnostic: it drives the JAX adapter
+    exactly like the torch/MLX adapters (the agnosticism proof)."""
+    pytest.importorskip("jax")
+    from server.engine import GenerateParams, Session
+
+    session = Session.from_axon(
+        QWEN3_AXON,
+        checkpoint_dir=QWEN3_CHECKPOINT,
+        backend="jax",
+        tokenizer_dir=QWEN3_CHECKPOINT,
+    )
+    params = GenerateParams(max_new_tokens=3)
+    ids = list(session.generate_ids([9707, 9370, 11, 1871], params=params))
+    assert len(ids) == 3
+    assert all(isinstance(token, int) for token in ids)

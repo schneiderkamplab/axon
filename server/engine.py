@@ -101,8 +101,11 @@ class Session:
     ) -> "Session":
         """Compile a materialized ``.axon`` file and wrap it in a backend.
 
-        ``backend`` selects the adapter (``"mlx"`` or ``"torch"``); ``dtype``
-        defaults to ``float16`` on MLX and ``float32`` on torch (CPU-safe).
+        ``backend`` selects the adapter (``"mlx"``, ``"torch"`` or ``"jax"``);
+        ``dtype`` defaults to ``float16`` on MLX and ``float32`` on torch and
+        jax (CPU-safe). The backend choice lives in compilation: each adapter
+        is paired with its own loader, which lowers and emits a backend-specific
+        artifact from the same axon source.
         """
         path = Path(axon_path)
         tokenizer = cls._load_tokenizer(tokenizer_dir, checkpoint_dir, path)
@@ -129,7 +132,19 @@ class Session:
                 device=device,
             )
             return cls(TorchBackend(model, device=device), tokenizer)
-        raise ValueError(f"Unknown backend {backend!r}: expected 'mlx' or 'torch'")
+        if backend == "jax":
+            from .backends import JaxBackend
+            from .loading import load_jax_model
+
+            model = load_jax_model(
+                path,
+                checkpoint_dir=checkpoint_dir,
+                dtype=dtype or "float32",
+            )
+            return cls(JaxBackend(model), tokenizer)
+        raise ValueError(
+            f"Unknown backend {backend!r}: expected 'mlx', 'torch' or 'jax'"
+        )
 
     @staticmethod
     def _load_tokenizer(

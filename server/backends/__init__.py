@@ -6,8 +6,9 @@ normalization, and warm-up for its tensor library, so adding a backend never
 touches the engine.
 """
 
+from .jax import JaxBackend
 from .mlx import MlxBackend
 from .protocol import ModelBackend
 from .torch import TorchBackend
 
-__all__ = ["MlxBackend", "ModelBackend", "TorchBackend"]
+__all__ = ["JaxBackend", "MlxBackend", "ModelBackend", "TorchBackend"]
