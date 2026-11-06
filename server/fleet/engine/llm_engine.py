@@ -85,9 +85,11 @@ class LLMEngine:
         self.backend = backend
         self.model_runner = _RUNNER_BACKENDS[backend](config, model)
         if backend == "jax":
-            # Compile the decode buckets up front (each is a multi-second XLA
-            # compile that would otherwise land inside the first requests).
+            # Compile the decode and prefill buckets up front (each is a
+            # multi-second XLA compile that would otherwise land inside the
+            # first requests).
             self.model_runner.warmup_decode_buckets()
+            self.model_runner.warmup_prefill_buckets()
         self.tokenizer = tokenizer
         if config.eos == -1 and tokenizer is not None:
             config.eos = getattr(tokenizer, "eos_token_id", -1)

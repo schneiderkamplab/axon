@@ -35,6 +35,14 @@ from .sequence import Sequence
 
 __all__ = ["JaxModelRunner"]
 
+# Prefill sequence-length buckets: every distinct [1, S] shape is a fresh XLA
+# compile, so scheduled prefill pads up to the next bucket (padded token
+# slots park on the scratch block exactly like decode-bucket padding). The
+# table bounds compile count for the common short-prompt regime; beyond it
+# _bucket falls through to the exact size (a 700-token prompt pads to 1024,
+# a 5000-token one compiles exactly rather than padding to 8192).
+PREFILL_LENGTH_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+
 
 class JaxModelRunner:
     """Scheduler seam for a codegen2-jax serving artifact."""
@@ -194,12 +202,16 @@ class JaxModelRunner:
         }
 
     def _prepare_prefill_seq(self, seq: Sequence) -> dict[str, Any]:
-        """One sequence's prefill state: [1, S] ids/positions + int32 state arrays.
+        """One sequence's prefill state: [1, S_bucket] ids/positions + int32 state arrays.
 
         The slot walk mirrors ``ModelRunner.prepare_prefill`` for the
         scheduled range ``[num_cached_tokens, +num_scheduled_tokens)``;
         ``context_lens`` counts the tokens stored after this step (the
-        kernel's mask bound).
+        kernel's mask bound). The length bucket pads the row: padded token
+        slots park on the scratch block and padded ids/positions are 0, so
+        every padded row computes identical (garbage, discarded) outputs —
+        the same argument that keeps decode-bucket padding safe. The sample
+        row is ``live - 1``, not ``-1``.
         """
         if not seq.block_table:
             raise ValueError(
@@ -209,8 +221,11 @@ class JaxModelRunner:
         start = seq.num_cached_tokens
         end = start + seq.num_scheduled_tokens
         n = end - start
-        ids = np.asarray([seq[start:end]], dtype=np.int32)
-        pos = np.arange(start, end, dtype=np.int32)[None, :]
+        s = _bucket(n, PREFILL_LENGTH_BUCKETS)
+        ids = np.zeros((1, s), dtype=np.int32)
+        pos = np.zeros((1, s), dtype=np.int32)
+        ids[0, :n] = seq[start:end]
+        pos[0, :n] = np.arange(start, end, dtype=np.int32)
         slots: list[int] = []
         start_block = start // self.block_size
         end_block = (end + self.block_size - 1) // self.block_size
@@ -223,6 +238,13 @@ class JaxModelRunner:
             else:
                 slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
             slots.extend(range(slot_start, slot_end))
+        if len(slots) != n:
+            raise RuntimeError(
+                f"prefill slot walk produced {len(slots)} slots for {n} "
+                f"scheduled tokens (sequence {seq.seq_id}); runner/scheduler "
+                "contract breach"
+            )
+        slots.extend([self.scratch_slot] * (s - n))
         w = _bucket(len(seq.block_table), WIDTH_BUCKETS)
         bt = np.full((1, w), -1, dtype=np.int32)
         bt[0, : len(seq.block_table)] = seq.block_table
@@ -238,16 +260,16 @@ class JaxModelRunner:
 
     # ── forward ─────────────────────────────────────────────────────────────
 
-    def run_model(self, state: dict[str, Any], *, last_row_only: bool = False) -> jax.Array:
+    def run_model(self, state: dict[str, Any], *, sample_last_live: bool = False) -> jax.Array:
         """One jit'd forward step; rebinds the functional pool.
 
         Returns logits ``[B, V]`` (one row per input row; padded rows carry
-        garbage the caller discards). ``last_row_only`` slices the hidden
-        state to the final position before the head: prefill sampling only
-        ever reads the last scheduled row, and the vocab matmul over all
-        ``S`` positions would add real prefill FLOPs for rows that are
-        discarded (the torch runner gathers ``sample_rows`` from full
-        ``[N, V]`` logits; here the slice happens before the head instead).
+        garbage the caller discards). ``sample_last_live`` slices the hidden
+        state to the last LIVE row before the head: prefill sampling only
+        ever reads that row, and the vocab matmul over the whole padded
+        length would add real prefill FLOPs for rows that are discarded
+        (the torch runner gathers ``sample_rows`` from full ``[N, V]``
+        logits; here the slice happens before the head instead).
         """
         result = self.model.forward(
             input_ids=state["input_ids"],
@@ -259,8 +281,8 @@ class JaxModelRunner:
         )
         self.kv_pool = result["new_kv"]
         hidden = result["hidden"]
-        if last_row_only:
-            hidden = hidden[:, -1:, :]
+        if sample_last_live:
+            hidden = hidden[:, state["live"] - 1 : state["live"], :]
         logits = self.model.compute_logits(hidden)
         return logits.reshape(-1, logits.shape[-1])
 
@@ -273,7 +295,7 @@ class JaxModelRunner:
             tokens: list[int] = []
             for seq in seqs:
                 state = self._prepare_prefill_seq(seq)
-                logits = self.run_model(state, last_row_only=True)  # [1, V]
+                logits = self.run_model(state, sample_last_live=True)  # [1, V]
                 params = self._prepare_sample([seq])
                 token_ids = self.sampler(
                     logits,
@@ -337,6 +359,38 @@ class JaxModelRunner:
             # separate from the forward's).
             self.model.compute_logits(result["hidden"])
         print(f"fleet(jax): decode buckets warmed {batch_buckets} at width {w}")
+
+    def warmup_prefill_buckets(
+        self, length_buckets: tuple[int, ...] = (1, 16, 32, 64)
+    ) -> None:
+        """Compile the prefill jit for the common short-prompt length buckets.
+
+        Each distinct ``[1, S]`` shape is a fresh XLA compile; real requests
+        pad to ``PREFILL_LENGTH_BUCKETS`` (see ``_prepare_prefill_seq``), so
+        warming the small buckets keeps those compiles out of the first
+        requests. Longer buckets (128+) compile on first use — rarer, and
+        their pad waste would be the price even if warmed. Warmup state is
+        scratch-only (context_len 1), so no live pool state is touched.
+        """
+        w = 1
+        for s in length_buckets:
+            ids = np.zeros((1, s), dtype=np.int32)
+            pos = np.zeros((1, s), dtype=np.int32)
+            slot = np.full((s,), self.scratch_slot, dtype=np.int32)
+            bt = np.full((1, w), self.scratch_block, dtype=np.int32)
+            result = self.model.forward(
+                input_ids=jnp.asarray(ids),
+                positions=jnp.asarray(pos),
+                kv_pool=self.kv_pool,
+                block_tables=jnp.asarray(bt),
+                context_lens=jnp.asarray(np.ones((1,), dtype=np.int32)),
+                slot_mapping=jnp.asarray(slot),
+            )
+            self.kv_pool = result["new_kv"]
+            # [1, 1, D] hidden — the same head shape every prefill slice
+            # produces, so this also warms the prefill head jit.
+            self.model.compute_logits(result["hidden"][:, -1:, :])
+        print(f"fleet(jax): prefill length buckets warmed {length_buckets} at width {w}")
 
 
 def _jax_device_memory_budget() -> int:
