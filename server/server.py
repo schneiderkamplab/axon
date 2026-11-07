@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 import time
 import uuid
@@ -114,10 +115,25 @@ def _sse_chunks(state: _ServeState, kind: str, prompt: str, body: dict[str, Any]
         }
         return f"data: {json.dumps(payload)}\n\n"
 
+    # The content chunk is the hot path (one per yield; the fleet engine
+    # yields one batch per queue drain — several tokens under load), and
+    # json.dumps of the whole payload re-serializes the request-constant
+    # fields every time. Bake the constant prefix once and wrap only the
+    # content string: byte-identical output, a fraction of the serializing
+    # and dict-building work per token under the GIL.
+    content_head = (
+        'data: {"id": ' + json.dumps(request_id)
+        + ', "object": ' + json.dumps(object_name)
+        + f', "created": {created}'
+        + ', "model": ' + json.dumps(state.model_name)
+        + ', "choices": [{"index": 0, "delta": {"content": '
+    )
+    content_tail = '}, "finish_reason": null}]}\n\n'
+
     stats: dict[str, Any] = {}
     yield chunk({"role": "assistant"} if kind == "chat" else {})
-    for text in state.session.generate(prompt, params, stats):
-        yield chunk({"content": text})
+    for text in state.session.generate_batches(prompt, params, stats):
+        yield content_head + json.dumps(text) + content_tail
     yield chunk({}, finish_reason=stats.get("finish_reason", "stop"))
     if include_usage:
         prompt_tokens = int(stats.get("prompt_tokens", 0))
@@ -142,7 +158,7 @@ def _full_completion(state: _ServeState, prompt: str, body: dict[str, Any]) -> d
     params = _params_from_body(body)
     stats: dict[str, Any] = {}
     pieces: list[str] = []
-    for text in state.session.generate(prompt, params, stats):
+    for text in state.session.generate_batches(prompt, params, stats):
         pieces.append(text)
     prompt_tokens = int(stats.get("prompt_tokens", 0))
     completion_tokens = int(stats.get("completion_tokens", 0))
@@ -598,6 +614,13 @@ def serve(
             f"unknown engine {engine!r}: expected 'session', 'fleet' or 'encoder'"
         )
     model_name = Path(axon_path).stem
+    # The engine thread's launch phase and the per-stream consumer threads
+    # share the GIL; at the 5 ms default switch interval a consumer that
+    # misses the device-wait window can hold the GIL a full interval and
+    # push the next launch past the in-flight step's completion, which
+    # drains the decode pipeline (measured as multi-ms step-time
+    # oscillation at c16). A shorter interval bounds that handoff latency.
+    sys.setswitchinterval(0.001)
     state = _ServeState(
         session,
         model_name,
@@ -606,7 +629,13 @@ def serve(
     )
 
     handler = type("_BoundHandler", (_Handler,), {"state": state})
-    httpd = ThreadingHTTPServer((host, port), handler)
+    # A serving endpoint takes connection bursts (one per open stream when a
+    # client ramps to full concurrency). The stdlib default listen backlog of
+    # 5 drops excess SYNs and leaves clients stalled on 1-second kernel
+    # retransmits right inside their ramp-up — which is measured latency at
+    # every concurrency level. Bound the accept queue properly instead.
+    server_cls = type("_BoundServer", (ThreadingHTTPServer,), {"request_queue_size": 128})
+    httpd = server_cls((host, port), handler)
     print(
         f"axon-serve: {model_name} on http://{host}:{port} "
         f"(engine={engine}, max_concurrency={max_concurrency})"

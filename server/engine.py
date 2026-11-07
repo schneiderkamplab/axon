@@ -266,6 +266,22 @@ class Session:
         token_stream = self.generate_ids(prompt, params, stats)
         yield from stream_text(self.tokenizer, token_stream, params.stop, stats)
 
+    def generate_batches(
+        self,
+        prompt: str | list[int],
+        params: GenerateParams | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
+        """Stream decoded text deltas under the batched streaming contract.
+
+        The sequential engine decodes one token at a time, so its batches are
+        single deltas — this is ``generate`` verbatim; the fleet engine's
+        ``generate_batches`` coalesces several tokens per yield when the
+        consumer (HTTP/SSE layer) is the bottleneck. The OpenAI surface sees
+        the same text either way; only chunk granularity can differ.
+        """
+        yield from self.generate(prompt, params, stats)
+
     # ── internals ───────────────────────────────────────────────────────────
 
     def _forward_step(self, state: DecodeState) -> tuple[Any, Any]:

@@ -99,6 +99,16 @@ class LLMEngine:
         # step launched at the TOP of the steady tick, before the in-flight
         # resolve; it becomes the next tick's in-flight record.
         self._inflight_next: dict | None = None
+        # Deferred-output emission (pipelined steady path, emitter set): the
+        # tick's launch is its GIL-heavy phase, and consumer threads woken by
+        # a publish right before it chop that launch into GIL slices (measured
+        # at c16: launch 3.4 -> 7.3 ms with 16 text consumers). Resolved
+        # outputs are therefore held and handed to ``emitter`` right AFTER the
+        # next launch, so the woken consumers run during the next collect's
+        # device wait instead. Without an emitter the legacy behavior holds:
+        # every tick returns its own outputs.
+        self.emitter: Any = None
+        self._deferred_outputs: tuple[list[tuple[int, list[int]]], list[tuple[int, int]]] | None = None
         atexit.register(self.exit)
 
     def exit(self) -> None:
@@ -146,7 +156,11 @@ class LLMEngine:
         With ``pipelined_scheduler`` the tick is lagged: it resolves the
         previous launch (readback + bookkeeping) and launches the next one,
         which was pre-booked during the previous flight. The returned events
-        are always the resolved step's, in generation order.
+        are always the resolved step's, in generation order — UNLESS an
+        ``emitter`` is set, in which case the resolved outputs are delivered
+        through ``emitter`` one launch later (the GIL-convoy avoidance
+        documented on ``_deferred_outputs``) and the tick returns empty
+        lists.
         """
         if self.pipelined:
             return self._step_pipelined()
@@ -175,6 +189,9 @@ class LLMEngine:
             # scheduler policy — prefill priority, preemption — runs here.
             seqs, is_prefill = self.scheduler.schedule()
             num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+            if self._deferred_outputs is not None:
+                # Consumers run during the fill step's device wait.
+                self._flush_deferred_outputs()
             token_ids = self.model_runner.run(seqs, is_prefill)
             lengths_before = [len(seq.completion_token_ids) for seq in seqs]
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
@@ -185,6 +202,9 @@ class LLMEngine:
             ]
             outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
             self._launch_and_book(self.scheduler.book_next(pending_append=False))
+            if self.emitter is not None:
+                self._deferred_outputs = (outputs, new_tokens)
+                return [], [], num_tokens
             return outputs, new_tokens, num_tokens
         # Steady state: launch the booked step first when the runner can
         # chain it to the in-flight step's device tokens (jax greedy path) —
@@ -202,6 +222,11 @@ class LLMEngine:
                 booking, prev_tokens=inflight["out"], prev_seqs=inflight["seqs"]
             )
             self._booked = None
+        if self._deferred_outputs is not None:
+            # The launch above was this tick's GIL-heavy phase: hand the
+            # previous resolve's tokens to the emitter now, so the woken
+            # consumer threads run during collect's device wait.
+            self._flush_deferred_outputs()
         token_ids = self._collect_inflight(inflight)
         rows = inflight["rows"]
         seq_rows = inflight["seqs"] if rows is None else [inflight["seqs"][i] for i in rows]
@@ -220,7 +245,21 @@ class LLMEngine:
                 # have freed blocks or finished sequences.
                 booking = self.scheduler.book_next(pending_append=False)
             self._launch_and_book(booking)
+        if self.emitter is not None:
+            # Defer past the next tick's launch (see _deferred_outputs).
+            self._deferred_outputs = (outputs, new_tokens)
+            return [], [], -inflight["n"]
         return outputs, new_tokens, -inflight["n"]
+
+    def _flush_deferred_outputs(self) -> None:
+        if self._deferred_outputs is not None and self.emitter is not None:
+            outputs, new_tokens = self._deferred_outputs
+            self._deferred_outputs = None
+            self.emitter(outputs, new_tokens)
+
+    def flush_deferred_outputs(self) -> None:
+        """Emit any deferred resolved outputs now (the session's idle path)."""
+        self._flush_deferred_outputs()
 
     def _launch_and_book(self, booking: dict | None) -> None:
         """Stage + launch one booking, then book the step after it.

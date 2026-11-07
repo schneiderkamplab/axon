@@ -25,7 +25,7 @@ import queue
 import threading
 from typing import Any, Iterator
 
-from ..detokenize import stream_text
+from ..detokenize import stream_text, stream_text_batches
 from ..engine import GenerateParams
 from .engine import LLMEngine
 from .engine.cudagraphs import BATCH_BUCKETS
@@ -65,12 +65,23 @@ class FleetSession:
         self._commands: queue.SimpleQueue = queue.SimpleQueue()
         # Subscriber queues and tickets live ONLY on the engine thread
         # (registered in _add, removed at finish/abort) — no lock needed.
-        self._subscribers: dict[int, queue.Queue] = {}
+        self._subscribers: dict[int, queue.SimpleQueue] = {}
         self._tickets: dict[int, _Ticket] = {}
+        # Coalesced token publishing: per-subscriber buffers flushed as one
+        # ("tokens", list) event every _publish_batch_limit tokens instead of
+        # one ("token", int) per token. Each event wakes the request's
+        # handler thread — at c16 the per-token wakes were the engine
+        # thread's dominant GIL contention (measured 5-33ms step-spacing
+        # oscillation); coalescing holds the wake count near 4/tick.
+        self._pending_tokens: dict[int, list[int]] = {}
         self._pending = 0  # commands enqueued but not yet drained
         self._stopping = False
         self._cond = threading.Condition()
         self._thread = threading.Thread(target=self._loop, name="fleet-engine", daemon=True)
+        # Resolved outputs come back through _publish at the engine's chosen
+        # emit point (after each launch — see LLMEngine._deferred_outputs)
+        # instead of immediately after each tick.
+        self.engine.emitter = self._publish
         self._thread.start()
 
     @property
@@ -88,8 +99,8 @@ class FleetSession:
     ) -> Iterator[str]:
         """Stream decoded completion text chunks as generation proceeds.
 
-        Same contract as ``Session.generate``: deltas come from full
-        re-decode, a stop-string truncation ends the stream (overriding
+        Same contract as ``Session.generate``: deltas come from incremental
+        decode, a stop-string truncation ends the stream (overriding
         ``finish_reason`` to ``"stop"``), and closing the generator early
         aborts the request inside the shared engine.
         """
@@ -98,6 +109,78 @@ class FleetSession:
         params = params or GenerateParams()
         token_stream = self.generate_ids(prompt, params, stats)
         yield from stream_text(self.engine.tokenizer, token_stream, params.stop, stats)
+
+    def generate_batches(
+        self,
+        prompt: str | list[int],
+        params: GenerateParams | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
+        """Stream decoded text deltas, one yield per drained token batch.
+
+        The HTTP layer's per-token cost (queue hop, JSON chunk, socket
+        write) is the fleet engine's bottleneck under load, so each queue
+        handoff carries every token published for this request since the
+        last drain and the text deltas are joined per batch. Semantics are
+        ``generate``'s exactly (``stream_text_batches`` feeds per token);
+        under no load each batch is a single token and the streams are
+        chunk-identical.
+        """
+        if self.engine.tokenizer is None:
+            raise RuntimeError("FleetSession requires a tokenizer to stream text")
+        params = params or GenerateParams()
+        batch_stream = self.generate_id_batches(prompt, params, stats)
+        yield from stream_text_batches(self.engine.tokenizer, batch_stream, params.stop, stats)
+
+    def generate_id_batches(
+        self,
+        prompt: str | list[int],
+        params: GenerateParams | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> Iterator[list[int]]:
+        """Yield batches of sampled token ids (excludes the prompt).
+
+        One blocking ``events.get()`` per batch, then a ``get_nowait`` drain
+        of everything already queued behind it — one queue hop per batch
+        instead of per token. Under no load the drain finds nothing and the
+        batch is a single token. The stats/EOS contract is ``generate_ids``'s
+        exactly (EOS and beyond-budget tokens are consumed, never yielded);
+        ``generate_ids`` is this generator flattened.
+        """
+        params = params or GenerateParams()
+        sampling = self._sampling_params(params)
+        prompt_ids = self._encode(prompt)
+        if stats is not None:
+            stats["prompt_tokens"] = len(prompt_ids)
+        ticket, events = self._submit(prompt_ids, sampling)
+        completion_tokens = 0
+        try:
+            while True:
+                kind, payload = events.get()
+                batch: list[int] = []
+                while kind == "tokens":
+                    for token in payload:
+                        if completion_tokens < sampling.max_tokens:
+                            completion_tokens += 1
+                            if token != self.eos or sampling.ignore_eos:
+                                batch.append(token)
+                    try:
+                        kind, payload = events.get_nowait()
+                    except queue.Empty:
+                        break
+                if batch:
+                    yield batch
+                if kind == "tokens":
+                    continue  # drain ran dry; block on the next event
+                if kind == "error":
+                    raise RuntimeError(f"fleet engine failed: {payload}")
+                # done
+                if stats is not None and payload != "aborted":
+                    stats["completion_tokens"] = completion_tokens
+                    stats["finish_reason"] = payload
+                return
+        finally:
+            self._cancel(ticket)
 
     def generate_ids(
         self,
@@ -113,31 +196,8 @@ class FleetSession:
         ``finish_reason`` (``"stop"`` on EOS, ``"length"`` when the budget
         is exhausted) as the request completes.
         """
-        params = params or GenerateParams()
-        sampling = self._sampling_params(params)
-        prompt_ids = self._encode(prompt)
-        if stats is not None:
-            stats["prompt_tokens"] = len(prompt_ids)
-        ticket, events = self._submit(prompt_ids, sampling)
-        completion_tokens = 0
-        try:
-            while True:
-                kind, payload = events.get()
-                if kind == "error":
-                    raise RuntimeError(f"fleet engine failed: {payload}")
-                if kind == "done":
-                    if stats is not None and payload != "aborted":
-                        stats["completion_tokens"] = completion_tokens
-                        stats["finish_reason"] = payload
-                    return
-                if completion_tokens >= sampling.max_tokens:
-                    continue  # zero-token budget: the prefill still yields one spurious token
-                completion_tokens += 1
-                if payload == self.eos and not sampling.ignore_eos:
-                    continue  # EOS consumed, never yielded (counted above)
-                yield payload
-        finally:
-            self._cancel(ticket)
+        for batch in self.generate_id_batches(prompt, params, stats):
+            yield from batch
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -240,8 +300,12 @@ class FleetSession:
 
     def _submit(
         self, prompt_ids: list[int], sampling: SamplingParams
-    ) -> tuple[_Ticket, queue.Queue]:
-        events: queue.Queue = queue.Queue()
+    ) -> tuple[_Ticket, queue.SimpleQueue]:
+        # SimpleQueue, not queue.Queue: every published token crosses this
+        # queue under the GIL — the C implementation's get/put is several
+        # times cheaper than the Python-level Condition machinery, and the
+        # drain loop in generate_id_batches hammers get_nowait.
+        events: queue.SimpleQueue = queue.SimpleQueue()
         ticket = _Ticket(sampling.ignore_eos)
         with self._cond:
             self._pending += 1
@@ -263,6 +327,10 @@ class FleetSession:
             if self._stopping:
                 break
             if self.engine.is_finished():
+                # The last tick deferred its outputs to the emitter (past the
+                # next launch, which will never come now) — hand them over
+                # before idling.
+                self.engine.flush_deferred_outputs()
                 with self._cond:
                     if self._pending > 0 or self._stopping:
                         continue
@@ -314,16 +382,45 @@ class FleetSession:
         if self.engine.abort(ticket.seq_id):
             self._finish(ticket.seq_id, "aborted")
 
+    def _publish_batch_limit(self) -> int:
+        """Tokens to accumulate per subscriber before one wake event.
+
+        Scales with the live decode batch so the TOTAL wake count per tick
+        stays roughly constant (~4) as concurrency grows; capped so a very
+        large batch cannot add hundreds of ms of token-delivery latency.
+        """
+        running = len(self.engine.scheduler.running)
+        return min(8, max(1, running // 4))
+
+    def _flush_pending(self, seq_id: int) -> None:
+        """Hand a subscriber its accumulated tokens (order before 'done')."""
+        pending = self._pending_tokens.pop(seq_id, None)
+        if pending:
+            events = self._subscribers.get(seq_id)
+            if events is not None:
+                events.put(("tokens", pending))
+
     def _publish(
         self,
         finished: list[tuple[int, list[int]]],
         new_tokens: list[tuple[int, int]],
     ) -> None:
+        batch_limit = self._publish_batch_limit()
         for seq_id, token in new_tokens:
             events = self._subscribers.get(seq_id)
-            if events is not None:
-                events.put(("token", token))
+            if events is None:
+                continue
+            pending = self._pending_tokens.get(seq_id)
+            if pending is None:
+                pending = self._pending_tokens[seq_id] = []
+            pending.append(token)
+            if len(pending) >= batch_limit:
+                del self._pending_tokens[seq_id]
+                events.put(("tokens", pending))
         for seq_id, completion in finished:
+            # The final tokens were published above through the pending
+            # buffer; flush it so they precede the 'done' event.
+            self._flush_pending(seq_id)
             ticket = self._tickets.get(seq_id)
             stopped_on_eos = (
                 ticket is not None
@@ -333,6 +430,7 @@ class FleetSession:
             self._finish(seq_id, "stop" if stopped_on_eos else "length")
 
     def _finish(self, seq_id: int, reason: str) -> None:
+        self._flush_pending(seq_id)
         events = self._subscribers.pop(seq_id, None)
         self._tickets.pop(seq_id, None)
         if events is not None:
@@ -340,6 +438,7 @@ class FleetSession:
 
     def _fail_all(self, error: Exception) -> None:
         for seq_id in list(self._subscribers):
+            self._flush_pending(seq_id)
             events = self._subscribers.pop(seq_id)
             events.put(("error", f"{type(error).__name__}: {error}"))
         self._tickets.clear()

@@ -31,6 +31,8 @@
 #   the batch out per sequence.
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -43,6 +45,34 @@ from .cudagraphs import BATCH_BUCKETS, WIDTH_BUCKETS, _bucket
 from .sequence import Sequence, SequenceStatus
 
 __all__ = ["JaxModelRunner"]
+
+
+def _enable_persistent_compile_cache() -> None:
+    """Cache XLA compilations across server restarts.
+
+    Every jit shape is a seconds-long compile on first use; the serving
+    protocol starts a fresh server per measured run, and without this cache
+    each start pays the whole decode/prefill compile matrix again — the
+    misses that land after the listener opens show up directly as benchmark
+    latency. Set ``AXON_JAX_COMPILE_CACHE=off`` to disable (jax's own
+    ``JAX_COMPILATION_CACHE_DIR`` environment variable overrides the
+    location).
+    """
+    if os.environ.get("AXON_JAX_COMPILE_CACHE", "").lower() == "off":
+        return
+    if os.environ.get("JAX_COMPILATION_CACHE_DIR", ""):
+        cache_dir = Path(os.environ["JAX_COMPILATION_CACHE_DIR"])
+    else:
+        cache_dir = Path.home() / ".cache" / "axon" / "jax-compile"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_enable_compilation_cache", True)
+    jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+    # Default is 1.0 s: anything cheaper wouldn't be cached, and the small
+    # shape compiles (sub-second) are exactly the ones that recur.
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.1)
+
+
+_enable_persistent_compile_cache()
 
 # Prefill sequence-length buckets: every distinct [1, S] shape is a fresh XLA
 # compile, so scheduled prefill pads up to the next bucket (padded token
@@ -614,61 +644,78 @@ class JaxModelRunner:
     def warmup_decode_buckets(
         self, batch_buckets: tuple[int, ...] = (1, 2, 4, 8, 16)
     ) -> None:
-        """Compile the decode jit for each batch bucket at the initial width.
+        """Compile the decode jits for every (batch bucket, width bucket) shape.
 
-        Each distinct (batch, width) shape is a fresh XLA compile (~seconds);
-        warming the buckets up front keeps them out of the measured steady
-        state. Later width buckets still compile on first use (the pool grows
-        with context) — bounded by WIDTH_BUCKETS over the run. Every call
-        here runs on scratch-only rows (ids 0, context_len 1), so the pool
-        state only gains scratch-block garbage no live row ever reads.
+        The decode jit boundary is the padded ``[B, W]`` state: ``B`` from
+        BATCH_BUCKETS, ``W`` from WIDTH_BUCKETS up to what ``max_model_len``
+        can reach (a row's block table grows one column per full block). A
+        completion of a few hundred tokens crosses several width buckets
+        mid-flight — every one of them is a fresh seconds-long XLA compile
+        if it first happens inside traffic, so the sweep warms the cross
+        product for BOTH decode paths: the fused greedy step (the hot
+        battery path) and the separate forward/head jits (any non-greedy
+        row in the batch forces that fallback).
+
+        Every call here runs on scratch-only rows (ids 0, context_len 1),
+        so the pool state only gains scratch-block garbage no live row ever
+        reads. The persistent compile cache (see module head) amortizes the
+        sweep across server restarts.
         """
-        w = 1
+        max_blocks = -(-self.config.max_model_len // self.block_size)
+        widths = [w for w in WIDTH_BUCKETS if w <= max_blocks]
+        compiles = 0
         for b in batch_buckets:
             ids = np.zeros((b, 1), dtype=np.int32)
             pos = np.zeros((b, 1), dtype=np.int32)
             slot = np.full((b,), self.scratch_slot, dtype=np.int32)
             lens = np.ones((b,), dtype=np.int32)
-            bt = np.full((b, w), self.scratch_block, dtype=np.int32)
-            # Fused greedy step first (the hot battery path): one compile per
-            # bucket shape, then the separate forward/head jits for the
-            # non-greedy fallback.
-            if not self._decode_step_ready():
-                self._build_decode_step()
-            tokens, self.kv_pool = self._decode_step(
-                self.model._flat_tensors,
-                jnp.asarray(np.zeros((b,), dtype=np.int32)),
-                jnp.asarray(pos),
-                self.kv_pool,
-                jnp.asarray(bt),
-                jnp.asarray(lens),
-                jnp.asarray(slot),
-            )
-            np.asarray(tokens)
-            result = self.model.forward(
-                input_ids=jnp.asarray(ids),
-                positions=jnp.asarray(pos),
-                kv_pool=self.kv_pool,
-                block_tables=jnp.asarray(bt),
-                context_lens=jnp.asarray(lens),
-                slot_mapping=jnp.asarray(slot),
-            )
-            self.kv_pool = result["new_kv"]
-            # Warm the head for this decode shape too (its jit boundary is
-            # separate from the forward's).
-            self.model.compute_logits(result["hidden"])
-        print(f"fleet(jax): decode buckets warmed {batch_buckets} at width {w}")
+            for w in widths:
+                bt = np.full((b, w), self.scratch_block, dtype=np.int32)
+                # Fused greedy step first (the hot battery path), then the
+                # separate forward/head jits for the non-greedy fallback.
+                if not self._decode_step_ready():
+                    self._build_decode_step()
+                tokens, self.kv_pool = self._decode_step(
+                    self.model._flat_tensors,
+                    jnp.asarray(np.zeros((b,), dtype=np.int32)),
+                    jnp.asarray(pos),
+                    self.kv_pool,
+                    jnp.asarray(bt),
+                    jnp.asarray(lens),
+                    jnp.asarray(slot),
+                )
+                np.asarray(tokens)
+                result = self.model.forward(
+                    input_ids=jnp.asarray(ids),
+                    positions=jnp.asarray(pos),
+                    kv_pool=self.kv_pool,
+                    block_tables=jnp.asarray(bt),
+                    context_lens=jnp.asarray(lens),
+                    slot_mapping=jnp.asarray(slot),
+                )
+                self.kv_pool = result["new_kv"]
+                # Warm the head for this decode shape too (its jit boundary is
+                # separate from the forward's).
+                self.model.compute_logits(result["hidden"])
+                compiles += 1
+        print(
+            f"fleet(jax): decode buckets warmed {batch_buckets} x widths "
+            f"{widths} ({compiles} shapes, block_size {self.block_size}, "
+            f"max_model_len {self.config.max_model_len})"
+        )
 
     def warmup_prefill_buckets(
-        self, length_buckets: tuple[int, ...] = (1, 16, 32, 64)
+        self, length_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
     ) -> None:
         """Compile the prefill jit for the common short-prompt length buckets.
 
         Each distinct ``[1, S]`` shape is a fresh XLA compile; real requests
         pad to ``PREFILL_LENGTH_BUCKETS`` (see ``_prepare_prefill_seq``), so
         warming the small buckets keeps those compiles out of the first
-        requests. Longer buckets (128+) compile on first use — rarer, and
-        their pad waste would be the price even if warmed. Warmup state is
+        requests. The default covers every bucket a short prompt can reach
+        (a 5-token prompt pads to 8, NOT 16 — the bucket table is dense).
+        Longer buckets (128+) compile on first use — rarer, and their pad
+        waste would be the price even if warmed. Warmup state is
         scratch-only (context_len 1), so no live pool state is touched.
         """
         w = 1
