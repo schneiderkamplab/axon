@@ -2051,8 +2051,13 @@ class _DirectJaxEmitter(_DirectTorchEmitter):
             x = args[0]
             eps = args[1] if len(args) > 1 else "1e-6"
             cast_float = args[3] if len(args) > 3 else "False"
+            # cast_float requests fp32 COMPUTE (numerical stability), not an
+            # fp32 result: the output must return to the input dtype or the
+            # next GEMM is promoted to fp32 (fp16 weights would run as
+            # sgemm — no tensor cores). Mirrors the torch emitter's
+            # y_float.to(dtype=x.dtype) contract.
             return (
-                f"self._rms_norm({x}.astype(jnp.float32), None, float({eps}))"
+                f"self._rms_norm({x}.astype(jnp.float32), None, float({eps})).astype({x}.dtype)"
                 f"if {cast_float} else self._rms_norm({x}, None, float({eps}))"
             )
         if primitive == "tensor_like":
