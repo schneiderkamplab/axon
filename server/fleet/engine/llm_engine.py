@@ -75,13 +75,6 @@ class LLMEngine:
             )
         Sequence.block_size = config.kvcache_block_size
         self.config = config
-        if backend == "jax" and config.pipelined_scheduler:
-            raise ValueError(
-                "backend='jax' does not support the pipelined decode scheduler: "
-                "the pipelined booking path is written against the torch "
-                "runner's staging/CUDA-graph seam. Drop --pipelined-scheduler "
-                "for the jax fleet."
-            )
         self.backend = backend
         self.model_runner = _RUNNER_BACKENDS[backend](config, model)
         if backend == "jax":
@@ -102,6 +95,10 @@ class LLMEngine:
         self.pipelined = config.pipelined_scheduler
         self._inflight: dict | None = None
         self._booked: dict | None = None
+        # Early-launched flight (jax runner, greedy bookings): the booked
+        # step launched at the TOP of the steady tick, before the in-flight
+        # resolve; it becomes the next tick's in-flight record.
+        self._inflight_next: dict | None = None
         atexit.register(self.exit)
 
     def exit(self) -> None:
@@ -120,14 +117,16 @@ class LLMEngine:
     def abort(self, seq_id: int) -> bool:
         """Drop a request wherever it lives (engine-thread only).
 
-        With the pipelined scheduler, a sequence inside the in-flight step is
-        still having its KV written by the device when the abort drains, so
-        its deallocation is deferred to that step's resolve (the readback
-        event proves the device is done). Everything else deallocates
-        immediately.
+        With the pipelined scheduler, a sequence inside an in-flight step
+        (or the early-launched one behind it) is still having its KV written
+        by the device when the abort drains, so its deallocation is deferred
+        to that step's resolve (the readback event proves the device is
+        done). Everything else deallocates immediately.
         """
-        defer = self._inflight is not None and any(
-            seq.seq_id == seq_id for seq in self._inflight["seqs"]
+        defer = any(
+            flight is not None
+            and any(seq.seq_id == seq_id for seq in flight["seqs"])
+            for flight in (self._inflight, self._inflight_next)
         )
         seq = self.scheduler.abort(seq_id, defer_dealloc=defer)
         return seq is not None
@@ -187,19 +186,40 @@ class LLMEngine:
             outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
             self._launch_and_book(self.scheduler.book_next(pending_append=False))
             return outputs, new_tokens, num_tokens
-        # Steady state: collect the in-flight step's tokens, resolve them,
-        # launch the booked step, book the step after it.
+        # Steady state: launch the booked step first when the runner can
+        # chain it to the in-flight step's device tokens (jax greedy path) —
+        # its enqueue then hides inside the in-flight flight instead of
+        # stacking on the resolve wait. Collect the in-flight step's tokens,
+        # resolve them, then book the step after the newly-launched one.
+        booking = self._booked
+        launched_next = None
+        if (
+            booking is not None
+            and inflight["out"] is not None
+            and getattr(self.model_runner, "can_launch_early", lambda _b: False)(booking)
+        ):
+            launched_next = self.model_runner.launch_booked(
+                booking, prev_tokens=inflight["out"], prev_seqs=inflight["seqs"]
+            )
+            self._booked = None
         token_ids = self._collect_inflight(inflight)
         rows = inflight["rows"]
         seq_rows = inflight["seqs"] if rows is None else [inflight["seqs"][i] for i in rows]
         outputs, new_tokens = self.scheduler.resolve_decoded(seq_rows, token_ids)
-        booking = self._booked
-        if booking is None:
-            # No booking survived (pool pressure deferred it, or a prefill
-            # was admitted): retry now that the resolve has run — it may
-            # have freed blocks or finished sequences.
-            booking = self.scheduler.book_next(pending_append=False)
-        self._launch_and_book(booking)
+        if launched_next is not None:
+            self._inflight = launched_next
+            nxt = self.scheduler.book_next(pending_append=True)
+            if nxt is not None:
+                self.model_runner.stage_booking(nxt)
+            self._booked = nxt
+        else:
+            booking = self._booked
+            if booking is None:
+                # No booking survived (pool pressure deferred it, or a prefill
+                # was admitted): retry now that the resolve has run — it may
+                # have freed blocks or finished sequences.
+                booking = self.scheduler.book_next(pending_append=False)
+            self._launch_and_book(booking)
         return outputs, new_tokens, -inflight["n"]
 
     def _launch_and_book(self, booking: dict | None) -> None:

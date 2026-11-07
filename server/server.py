@@ -355,13 +355,13 @@ def _fleet_session(
         )
     if backend == "jax" and any(
         value is not None
-        for value in (kv_kernel, norm_kernel, act_kernel, cache_kernel, enforce_eager, pipelined_scheduler)
+        for value in (kv_kernel, norm_kernel, act_kernel, cache_kernel, enforce_eager)
     ):
         raise ValueError(
             "backend='jax' accepts no torch-specific fleet options "
             "(--kv-kernel/--norm-kernel/--act-kernel/--cache-kernel/"
-            "--enforce-eager/--pipelined-scheduler are torch runner seams); "
-            "the jax runner has no counterpart yet and silently ignoring "
+            "--enforce-eager are torch runner seams); "
+            "the jax runner has no counterpart for them and silently ignoring "
             "them is not an option"
         )
     path = Path(axon_path)

@@ -77,8 +77,8 @@ def _apply_top_k(logits: jax.Array, top_ks: jax.Array, *, all_disabled: bool | N
     is strictly below the k-th largest value of its row.
     """
     vocab = logits.shape[-1]
+    ks = jnp.where(top_ks <= 0, vocab, jnp.minimum(top_ks, vocab))
     if all_disabled is None:
-        ks = jnp.where(top_ks <= 0, vocab, jnp.minimum(top_ks, vocab))
         all_disabled = bool((ks >= vocab).all())
     if all_disabled:
         return logits
