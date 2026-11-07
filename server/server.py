@@ -452,22 +452,32 @@ def _encoder_session(
     device: str | None = None,
     max_batch_size: int | None = None,
     max_batch_wait_ms: int | None = None,
-) -> Any:
+    backend: str = "torch",
+) -> "Any":
     """Build the batched encoder engine over an inference-profile artifact."""
     from .encoder import EncoderSession
     from .loading import default_checkpoint_dir
 
+    if backend not in ("torch", "jax"):
+        raise ValueError(
+            f"unknown encoder backend {backend!r}; expected 'torch' or 'jax'"
+        )
     path = Path(axon_path)
     checkpoint = (
         Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
     )
+    # dtype resolution mirrors the session engine: torch keeps its bfloat16
+    # default, jax defaults to the CPU-safe float32 (pass --dtype float16 for
+    # the fast path on cuda).
+    dtype = dtype or ("bfloat16" if backend == "torch" else "float32")
     return EncoderSession.from_axon(
         path,
         checkpoint_dir=checkpoint,
-        dtype=dtype or "bfloat16",
+        dtype=dtype,
         device=device or "cpu",
         max_batch_size=max_batch_size or 8,
         max_batch_wait_s=(max_batch_wait_ms or 20) / 1000.0,
+        backend=backend,
     )
 
 
@@ -501,7 +511,9 @@ def serve(
 
     ``engine="session"`` builds the per-request Session shim; ``engine="fleet"``
     builds the continuous-batching FleetSession over the paged serving
-    artifact. ``dtype`` resolution is per engine: MLX session float16, torch
+    artifact; ``engine="encoder"`` builds the batched classify engine over the
+    inference-profile artifact (backend torch eager, or jax with bucketed
+    shape warmup). ``dtype`` resolution is per engine: MLX session float16, torch
     and jax paths float32 (CPU-safe) unless given explicitly. ``device``
     places the fleet engine's model (default cpu; for the jax fleet it picks
     the jax parameter device); the session engine selects its backend — and
@@ -521,10 +533,11 @@ def serve(
     ``norm_kernel`` / ``act_kernel`` / ``cache_kernel`` /
     ``backend_intrinsics`` are fleet-only;
     """
-    if backend is not None and engine == "encoder":
+    if engine == "encoder" and backend not in (None, "torch", "jax"):
         raise ValueError(
-            "--backend applies to the session and fleet engines; the encoder "
-            "engine compiles the torch encoder artifact"
+            f"--backend {backend!r} is not available for the encoder engine; "
+            "the encoder compiles 'torch' (eager) or 'jax' (codegen2-jax "
+            "inference profile) artifacts"
         )
     if engine == "fleet" and backend not in (None, "torch", "jax"):
         raise ValueError(
@@ -578,7 +591,16 @@ def serve(
             device=device,
             max_batch_size=max_batch_size,
             max_batch_wait_ms=max_batch_wait_ms,
+            backend=backend or "torch",
         )
+        if warm_compile:
+            warm_t0 = time.perf_counter()
+            shapes = session.warmup()
+            if shapes:
+                print(
+                    f"axon-serve: encoder warmup finished in "
+                    f"{time.perf_counter() - warm_t0:.1f}s ({shapes} jax shapes)"
+                )
     elif engine == "session":
         if device is not None and (backend or "mlx") != "torch":
             raise ValueError(
@@ -663,7 +685,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-concurrency", type=int, default=2)
     parser.add_argument("--dtype", default=None, help="float16 on MLX, float32 on torch and jax by default")
-    parser.add_argument("--backend", choices=("mlx", "torch", "jax"), default=None, help="session engine: adapter/backend to compile and serve (default mlx; the backend choice happens at compilation — each backend lowers and emits its own artifact). fleet engine: model backend (default torch; 'jax' compiles the jax serving artifact — paged attention over a functional pool — and runs the JaxModelRunner; torch-only options like --kv-kernel/--enforce-eager are rejected with it). Encoder always compiles the torch encoder artifact")
+    parser.add_argument("--backend", choices=("mlx", "torch", "jax"), default=None, help="session engine: adapter/backend to compile and serve (default mlx; the backend choice happens at compilation — each backend lowers and emits its own artifact). fleet engine: model backend (default torch; 'jax' compiles the jax serving artifact — paged attention over a functional pool — and runs the JaxModelRunner; torch-only options like --kv-kernel/--enforce-eager are rejected with it). encoder engine: 'torch' (default, eager) or 'jax' (codegen2-jax inference profile with bucketed shape warmup)")
     parser.add_argument("--device", default=None, help="fleet model placement (default cpu; for --backend jax this is the jax parameter device, e.g. cuda:0)")
     parser.add_argument("--max-model-len", type=int, default=None, help="fleet: maximum sequence length (default: 4096, capped by the checkpoint)")
     parser.add_argument("--max-num-seqs", type=int, default=None, help="fleet: maximum concurrent sequences in the engine (default 512)")

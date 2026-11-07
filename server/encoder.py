@@ -10,6 +10,13 @@ the generated model with an ``attn_mask`` padding vector — the same
 ``Tensor[B,S]`` validity vector the privacy-filter graph binds as its
 optional ``attn_mask`` input.
 
+``backend`` selects the compiled artifact ("torch" eager, or "jax" through
+codegen2-jax's inference profile). The jax path buckets the batch and
+sequence shapes (every distinct [B, S] is a fresh XLA compile otherwise —
+the same discipline as the fleet runner's decode buckets) and pads rows and
+the batch up to the bucket; padded rows carry a copy of the first real row
+so their (discarded) outputs stay well-defined.
+
 Response contract mirrors vLLM's ``/pooling`` token_classify payload (per
 token, softmaxed class probabilities), so a benchmark client can treat both
 servers identically. Standard-library only, like the rest of the server.
@@ -26,6 +33,24 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["EncoderSession"]
+
+# Sequence-length buckets for the jax path: a request pads to the next
+# bucket, so the served shape space stays finite. Small buckets are
+# pre-compiled by ``warmup``; larger ones compile lazily on first use (the
+# fleet prefill-bucket pattern). The torch path pads to the exact batch
+# maximum and needs no bucketing (eager forwards are shape-agnostic).
+_S_BUCKETS = (32, 64, 128, 256, 512, 1024, 2048, 4096)
+_WARM_S_BUCKETS = (32, 64)
+
+
+def _bucket(n: int, buckets: tuple[int, ...]) -> int:
+    for b in buckets:
+        if n <= b:
+            return b
+    raise ValueError(
+        f"input length {n} exceeds the largest sequence bucket {buckets[-1]}; "
+        "shorten the input or serve this artifact with the torch backend"
+    )
 
 
 @dataclasses.dataclass
@@ -45,16 +70,34 @@ class EncoderSession:
         device: str = "cpu",
         max_batch_size: int = 8,
         max_batch_wait_s: float = 0.02,
+        backend: str = "torch",
     ) -> None:
-        import torch
-
+        if backend not in ("torch", "jax"):
+            raise ValueError(
+                f"unknown encoder backend {backend!r}; expected 'torch' or 'jax'"
+            )
         if max_batch_size < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
-        self.model = model.to(device).eval()
-        self.device = torch.device(device)
+        self.backend = backend
+        self._is_jax = backend == "jax"
+        if self._is_jax:
+            import jax.numpy as jnp  # noqa: F401 - fail fast on a missing jax
+
+            # Batch buckets follow the fleet decode buckets: a queued batch of
+            # n rows pads to the next bucket so the compiled shape space stays
+            # finite. Every distinct (B, S) pair is otherwise a fresh compile.
+            powers = [b for b in (1, 2, 4, 8, 16, 32, 64) if b < max_batch_size]
+            self._b_buckets = tuple(powers + [max_batch_size])
+        self.model = model
+        self.device = device
         self.tokenizer = tokenizer
         self.max_batch_size = int(max_batch_size)
         self.max_batch_wait_s = float(max_batch_wait_s)
+        if not self._is_jax:
+            import torch
+
+            self.model = model.to(device).eval()
+            self.device = torch.device(device)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             raise ValueError(
@@ -81,23 +124,46 @@ class EncoderSession:
         max_batch_wait_s: float = 0.02,
         optimize_graph: bool = True,
         backend_intrinsics: str | None = None,
+        backend: str = "torch",
     ) -> "EncoderSession":
         from .engine import Session as _Session
-        from .loading import default_checkpoint_dir, load_torch_model
+        from .loading import default_checkpoint_dir
 
+        if backend not in ("torch", "jax"):
+            raise ValueError(
+                f"unknown encoder backend {backend!r}; expected 'torch' or 'jax'"
+            )
         path = Path(axon_path)
         checkpoint = (
             Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
         )
-        model = load_torch_model(
-            path,
-            checkpoint_dir=checkpoint,
-            dtype=dtype,
-            device=device,
-            emit_profile="inference",
-            optimize_graph=optimize_graph,
-            backend_intrinsics=backend_intrinsics,
-        )
+        if backend == "jax":
+            from .loading import load_jax_model
+
+            # Inference profile (no paged KV, no decode loop); parameters
+            # follow the requested device when it names an accelerator.
+            model = load_jax_model(
+                path,
+                checkpoint_dir=checkpoint,
+                dtype=dtype,
+                emit_profile="inference",
+                optimize_graph=optimize_graph,
+                param_devices=(
+                    (device,) if device and not str(device).startswith("cpu") else None
+                ),
+            )
+        else:
+            from .loading import load_torch_model
+
+            model = load_torch_model(
+                path,
+                checkpoint_dir=checkpoint,
+                dtype=dtype,
+                device=device,
+                emit_profile="inference",
+                optimize_graph=optimize_graph,
+                backend_intrinsics=backend_intrinsics,
+            )
         # Tokenizers live in the HF-layout checkpoint; the opf-native binding
         # dir carries only weights/config. Fall back to the sibling ``hf``
         # directory when the binding dir has no tokenizer files.
@@ -123,6 +189,7 @@ class EncoderSession:
             device=device,
             max_batch_size=max_batch_size,
             max_batch_wait_s=max_batch_wait_s,
+            backend=backend,
         )
 
     # ── request side ────────────────────────────────────────────────────────
@@ -173,27 +240,14 @@ class EncoderSession:
         Returns one entry per ticket: the list of that ticket's per-text
         class-probability matrices (``[num_tokens, num_labels]``).
         """
-        import torch
-
         texts = [text for group in texts_per_ticket for text in group]
         encoded = self.tokenizer(texts, add_special_tokens=True)
         lengths = [len(ids) for ids in encoded["input_ids"]]
         max_len = max(lengths)
-        pad = self.pad_token_id
-        input_ids = torch.tensor(
-            [ids + [pad] * (max_len - len(ids)) for ids in encoded["input_ids"]],
-            dtype=torch.long,
-            device=self.device,
-        )
-        attn_mask = torch.tensor(
-            [[1.0] * length + [0.0] * (max_len - length) for length in lengths],
-            dtype=torch.float32,
-            device=self.device,
-        )
-        with torch.inference_mode():
-            out = self.model.forward(input_ids=input_ids, attn_mask=attn_mask)
-            logits = out if torch.is_tensor(out) else out.get("logits", out)
-            probs = torch.softmax(logits.float(), dim=-1)
+        if self._is_jax:
+            probs = self._forward_batch_jax(encoded["input_ids"], lengths, max_len)
+        else:
+            probs = self._forward_batch_torch(encoded["input_ids"], lengths, max_len)
         per_ticket: list[list[list[list[float]]]] = []
         cursor = 0
         for group in texts_per_ticket:
@@ -203,3 +257,90 @@ class EncoderSession:
                 cursor += 1
             per_ticket.append(ticket_rows)
         return per_ticket
+
+    def _forward_batch_torch(self, id_rows, lengths, max_len):
+        """Eager torch forward padded to the exact batch maximum."""
+        import torch
+
+        pad = self.pad_token_id
+        input_ids = torch.tensor(
+            [ids + [pad] * (max_len - len(ids)) for ids in id_rows],
+            dtype=torch.long,
+            device=self.device,
+        )
+        attn_mask = torch.tensor(
+            [[1.0] * n + [0.0] * (max_len - n) for n in lengths],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        with torch.inference_mode():
+            out = self.model.forward(input_ids=input_ids, attn_mask=attn_mask)
+            logits = out if torch.is_tensor(out) else out.get("logits", out)
+            return torch.softmax(logits.float(), dim=-1)
+
+    def _forward_batch_jax(self, id_rows, lengths, max_len):
+        """Jax forward over bucketed (batch, sequence) shapes.
+
+        Rows pad to the next sequence bucket (the ``attn_mask`` zeros keep
+        padded columns out of every real row's attention); the batch pads to
+        the next batch bucket with copies of the first real row, whose
+        (discarded) outputs stay well-defined. Batches larger than the top
+        bucket chunk into consecutive forwards — same semantics, one
+        executable per bucketed shape.
+        """
+        import jax.numpy as jnp
+        import numpy as np
+
+        top_b = self._b_buckets[-1]
+        pad = self.pad_token_id
+        chunks = []
+        for start in range(0, len(id_rows), top_b):
+            rows = id_rows[start : start + top_b]
+            chunk_lengths = lengths[start : start + top_b]
+            b = _bucket(len(rows), self._b_buckets)
+            s = _bucket(max_len, _S_BUCKETS)
+            ids = np.zeros((b, s), dtype=np.int32)
+            mask = np.zeros((b, s), dtype=np.float32)
+            for i, row in enumerate(rows):
+                ids[i, : len(row)] = row
+                mask[i, : chunk_lengths[i]] = 1.0
+            for i in range(len(rows), b):
+                ids[i] = ids[0]
+                mask[i] = 1.0
+            out = self.model.forward(
+                input_ids=jnp.asarray(ids), attn_mask=jnp.asarray(mask)
+            )
+            logits = np.asarray(out if not isinstance(out, dict) else out["logits"], dtype=np.float32)
+            peak = logits.max(axis=-1, keepdims=True)
+            ex = np.exp(logits - peak)
+            chunks.append(ex / ex.sum(axis=-1, keepdims=True))
+        if len(chunks) == 1:
+            return chunks[0]
+        return np.concatenate(chunks, axis=0)
+
+    def warmup(self) -> int:
+        """Pre-compile the jax forward for the warm shape set.
+
+        Torch eager forwards are shape-agnostic — nothing to warm. The jax
+        path compiles every (batch bucket, warm sequence bucket) pair the
+        server will meet in light traffic, so first requests don't pay
+        seconds-long XLA compiles; larger sequence buckets compile lazily on
+        first use (the fleet prefill-bucket pattern). Returns the number of
+        compiled shapes (0 for the torch backend).
+        """
+        if not self._is_jax:
+            return 0
+        import jax.numpy as jnp
+        import numpy as np
+
+        count = 0
+        for b in self._b_buckets:
+            for s in _WARM_S_BUCKETS:
+                ids = np.zeros((b, s), dtype=np.int32)
+                mask = np.ones((b, s), dtype=np.float32)
+                out = self.model.forward(
+                    input_ids=jnp.asarray(ids), attn_mask=jnp.asarray(mask)
+                )
+                _ = np.asarray(out if not isinstance(out, dict) else out["logits"])
+                count += 1
+        return count
