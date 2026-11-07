@@ -114,7 +114,8 @@ class EncoderSession:
             tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_target))
         except Exception as error:
             raise RuntimeError(
-                f"the encoder engine requires a tokenizer at {tokenizer_target!r}"
+                f"the encoder engine requires a working tokenizer at "
+                f"{tokenizer_target!r}: {type(error).__name__}: {error}"
             ) from error
         return cls(
             model,
