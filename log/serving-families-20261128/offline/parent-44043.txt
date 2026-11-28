@@ -1,0 +1,4 @@
+2026-11-28 13:12:13 run_start total_pairs=1 total_rows=1 backends=['codegen2-torch'] devices=['cuda:0'] max_concurrent=1
+2026-11-28 13:12:13 child_start pair_index=0 backend=codegen2-torch pid=44043 device=cuda:0 axon=generic-privacy-filter.axon checkpoint=openai/privacy-filter model_dir=/work/dfm/jacobwashere/models/openai/privacy-filter log_path=log-44043-generic-privacy-filter__codegen2-torch-privacy-filter.txt
+2026-11-28 13:13:10 child_finish pair_index=0 backend=codegen2-torch pid=44043 status=ok masked_top1_eq=ERROR masked_max_abs_diff=ERROR masked_max_rel_diff=ERROR
+2026-11-28 13:13:10 run_finish total_rows=1

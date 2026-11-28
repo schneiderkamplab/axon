@@ -1,0 +1,53 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/work/dfm/jacobwashere/axon-gates/server/__main__.py", line 4, in <module>
+    main()
+    ~~~~^^
+  File "/work/dfm/jacobwashere/axon-gates/server/server.py", line 747, in main
+    serve(
+    ~~~~~^
+        args.axon,
+        ^^^^^^^^^^
+    ...<17 lines>...
+        tool_call_parser=args.tool_call_parser,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/work/dfm/jacobwashere/axon-gates/server/server.py", line 590, in serve
+    session: _AnySession = _fleet_session(
+                           ~~~~~~~~~~~~~~^
+        Path(axon_path),
+        ^^^^^^^^^^^^^^^^
+    ...<7 lines>...
+        kv_kernel=kv_kernel,
+        ^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/work/dfm/jacobwashere/axon-gates/server/server.py", line 461, in _fleet_session
+    model = load_torch_model(
+        path,
+    ...<4 lines>...
+        device=target_device,
+    )
+  File "/work/dfm/jacobwashere/axon-gates/server/loading.py", line 251, in load_torch_model
+    graph_program, model_config = _compile_graph_program(
+                                  ~~~~~~~~~~~~~~~~~~~~~~^
+        path,
+        ^^^^^
+    ...<3 lines>...
+        backend_intrinsics=backend_intrinsics,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/work/dfm/jacobwashere/axon-gates/server/loading.py", line 157, in _compile_graph_program
+    graph_program = optimize_graph_program(
+        graph_program,
+        config=GraphOptimizeConfig(backend_intrinsics=backend_intrinsics),
+    )
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon/graph_ir/optimize.py", line 16643, in optimize_graph_program
+    _rewrite_torch_paged_attention_intrinsics(current)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon/graph_ir/optimize.py", line 7419, in _rewrite_torch_paged_attention_intrinsics
+    raise ValueError(masking_error)
+ValueError: masking builtin 'Masking.causal_mask_for_input_keep' binds a non-null window; the paged runtime does not support windowed (banded) masks — drop a vacuous full-capacity window from the model definition, or do not compile this model with the paged profile

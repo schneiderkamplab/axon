@@ -1,0 +1,64 @@
+Parent log: log/serving-families-20261128/offline/parent-44043.txt
+synapse axon-benchmark:   0%|          | 0/1 [00:00<?, ?row/s]synapse axon-benchmark: 100%|██████████| 1/1 [00:56<00:00, 56.89s/row]synapse axon-benchmark: 100%|██████████| 1/1 [00:56<00:00, 56.89s/row]
+[model-download] openai/privacy-filter: fetching sibling manifest from openai/privacy-filter
+[model-download] openai/privacy-filter: downloading config.json
+[model-download] openai/privacy-filter: downloading tokenizer.json
+[model-download] openai/privacy-filter: downloading tokenizer_config.json
+[model-download] openai/privacy-filter: downloading 2 weight file(s) in parallel (workers=2)
+[model-download] openai/privacy-filter: queue model.safetensors
+[model-download] openai/privacy-filter: queue original/config.json
+[model-download] openai/privacy-filter: finished original/config.json
+[model-download] openai/privacy-filter: finished model.safetensors
+[model-download] openai/privacy-filter: download complete
+
+================================================================================
+Axon file:      /work/dfm/jacobwashere/axon-gates/synapse/models/privacy-filter/generic-privacy-filter.axon
+Checkpoint:     openai/privacy-filter
+Model dir:      /work/dfm/jacobwashere/models/openai/privacy-filter
+================================================================================
+
+Benchmark pair failed: backend=codegen2-torch axon=/work/dfm/jacobwashere/axon-gates/synapse/models/privacy-filter/generic-privacy-filter.axon checkpoint=openai/privacy-filter
+Traceback (most recent call last):
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon_benchmark.py", line 1105, in _run_benchmark_jobs_serial
+    result = _run_benchmark_pair(pair, device=device, **backend_kwargs)
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon_benchmark.py", line 970, in _run_benchmark_pair
+    result = _run_axon_test_single(
+        axon_file=pair.axon_file,
+    ...<41 lines>...
+        generate_repeat=generate_repeat,
+    )
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon_test.py", line 5122, in _run_axon_test_single
+    hf_result = _run_hf_side(exec_device_str)
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon_test.py", line 4601, in _run_hf_side
+    hf = _load_hf_masked_lm_reference(
+        model_dir=resolved_hf_model_dir,
+    ...<5 lines>...
+        model_config=model_config,
+    )
+  File "/work/dfm/jacobwashere/axon-gates/synapse/axon_test.py", line 1198, in _load_hf_masked_lm_reference
+    model = AutoModelForMaskedLM.from_pretrained(
+        str(model_dir),
+    ...<3 lines>...
+        trust_remote_code=trust_remote_code,
+    )
+  File "/home/ucloud/miniforge3/lib/python3.13/site-packages/transformers/models/auto/auto_factory.py", line 414, in from_pretrained
+    raise ValueError(
+    ...<2 lines>...
+    )
+ValueError: Unrecognized configuration class <class 'transformers.models.openai_privacy_filter.configuration_openai_privacy_filter.OpenAIPrivacyFilterConfig'> for this kind of AutoModel: AutoModelForMaskedLM.
+Model type should be one of AlbertConfig, BartConfig, BertConfig, BigBirdConfig, CamembertConfig, ConvBertConfig, Data2VecTextConfig, DebertaConfig, DebertaV2Config, DistilBertConfig, ElectraConfig, ErnieConfig, EsmConfig, EsmcConfig, EuroBertConfig, FlaubertConfig, FNetConfig, FunnelConfig, GteConfig, IBertConfig, JinaEmbeddingsV3Config, LayoutLMConfig, LongformerConfig, LukeConfig, MBartConfig, MegatronBertConfig, MobileBertConfig, ModernBertConfig, ModernVBertConfig, MPNetConfig, MraConfig, MvpConfig, NeoMMEConfig, NomicBertConfig, NystromformerConfig, PerceiverConfig, ReformerConfig, RemBertConfig, RobertaConfig, RobertaPreLayerNormConfig, RoCBertConfig, RoFormerConfig, SqueezeBertConfig, TapasConfig, UltrabertConfig, XLMConfig, XLMRobertaConfig, XLMRobertaXLConfig, XmodConfig, YosoConfig.
+
+result.backend=codegen2-torch
+result.axon=generic-privacy-filter.axon
+result.checkpoint=openai/privacy-filter
+result.model_dir=/work/dfm/jacobwashere/models/openai/privacy-filter
+result.fallback=none
+result.masked_top1_eq=ERROR
+result.masked_max_abs_diff=ERROR
+result.masked_max_rel_diff=ERROR
+result.error=ERROR: ValueError: Unrecognized configuration class <class 'transformers.models.openai_privacy_filter.configuration_openai_privacy_filter.OpenAIPrivacyFilterConfig'> for this kind of AutoModel: AutoModelForMaskedLM.
+Model type should be one of AlbertConfig, BartConfig, BertConfig, BigBirdConfig, CamembertConfig, ConvBertConfig, Data2VecTextConfig, DebertaConfig, DebertaV2Config, DistilBertConfig, ElectraConfig, ErnieConfig, EsmConfig, EsmcConfig, EuroBertConfig, FlaubertConfig, FNetConfig, FunnelConfig, GteConfig, IBertConfig, JinaEmbeddingsV3Config, LayoutLMConfig, LongformerConfig, LukeConfig, MBartConfig, MegatronBertConfig, MobileBertConfig, ModernBertConfig, ModernVBertConfig, MPNetConfig, MraConfig, MvpConfig, NeoMMEConfig, NomicBertConfig, NystromformerConfig, PerceiverConfig, ReformerConfig, RemBertConfig, RobertaConfig, RobertaPreLayerNormConfig, RoCBertConfig, RoFormerConfig, SqueezeBertConfig, TapasConfig, UltrabertConfig, XLMConfig, XLMRobertaConfig, XLMRobertaXLConfig, XmodConfig, YosoConfig.
+
+| backend | axon | checkpoint | model dir | fallback | masked top-1 eq | masked max abs diff | masked max rel diff |
+|---|---|---|---|---|---|---|---|
+| codegen2-torch | /work/dfm/jacobwashere/axon-gates/synapse/models/privacy-filter/generic-privacy-filter.axon | openai/privacy-filter | /work/dfm/jacobwashere/models/openai/privacy-filter | none | ERROR | ERROR | ERROR |

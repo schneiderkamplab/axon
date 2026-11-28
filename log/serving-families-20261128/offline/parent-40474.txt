@@ -1,0 +1,4 @@
+2026-11-28 13:08:13 run_start total_pairs=1 total_rows=1 backends=['codegen2-torch'] devices=['cuda:0'] max_concurrent=1
+2026-11-28 13:08:13 child_start pair_index=0 backend=codegen2-torch pid=40474 device=cuda:0 axon=generic-ettin-decoder.axon checkpoint=jhu-clsp/ettin-decoder-1b model_dir=/work/dfm/jacobwashere/models/jhu-clsp/ettin-decoder-1b log_path=log-40474-generic-ettin-decoder__codegen2-torch-ettin-decoder-1b.txt
+2026-11-28 13:10:56 child_finish pair_index=0 backend=codegen2-torch pid=40474 status=ok masked_top1_eq=True masked_max_abs_diff=0.125 masked_max_rel_diff=1.9938271045684814
+2026-11-28 13:10:56 run_finish total_rows=1
