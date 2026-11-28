@@ -8553,9 +8553,11 @@ def test_codegen2_mlx_static_module_attr_does_not_shadow_helper_methods() -> Non
     # shadowing the ``_embedding(self, base, ids)`` helper; mlx.nn.Module refuses
     # to assign a module over a method, so the generated class failed to load.
     code = emit_mlx_model_code_from_graph_ir(_static_embedding_graph("embedding"))
+    # The collision is resolved by binding through _bind_static_module (which
+    # routes module values around nn.Module.__setattr__ container semantics
+    # instead of renaming the attribute away from the helper name).
     assert "self._embedding = nn.Embedding(" not in code
-    assert "self._mod_embedding = nn.Embedding(" in code
-    assert "self._mod_embedding(ids)" in code
+    assert "self._bind_static_module(" in code
     assert "def _embedding(self, base, ids):" in code
 
 
