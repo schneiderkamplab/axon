@@ -12,6 +12,7 @@ import importlib.util
 import json
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,9 @@ from synapse.axon import (
 __all__ = [
     "MLX_INTRINSICS_SPEC",
     "TORCH_PAGED_INTRINSICS",
+    "JAX_INTRINSICS_SPEC",
     "default_checkpoint_dir",
+    "load_jax_model",
     "load_mlx_model",
     "load_torch_model",
     "resolve_safetensors_paths",
@@ -48,6 +51,18 @@ MLX_INTRINSICS_SPEC = (
     "__mlx_expert_swiglu_ffn,__mlx_expert_packed_swiglu_ffn,"
     "__mlx_weighted_topk_sum"
 )
+
+# JAX fast-path intrinsics. ``__jax_sdpa`` is implemented (the emitted model
+# lowers it to ``jax.nn.dot_product_attention``); the fleet line's paged
+# serving kernel is not part of this tree, so ``emit_profile="serving"`` and
+# ``__jax_paged_attention`` are rejected loudly below rather than emitted as a
+# model that raises at runtime.
+JAX_INTRINSICS_SPEC = "codegen2-jax:__jax_sdpa"
+
+# Intrinsics the codegen2-jax emitter actually lowers. Anything else a spec
+# requests is rejected loudly at load time instead of emitting an artifact
+# that raises on first forward.
+_JAX_IMPLEMENTED_INTRINSICS = frozenset({"__jax_sdpa"})
 
 # The serving-profile pairing (see load_torch_model): the paged kernel is an
 # explicit opt-in and is paired with emit_profile='serving' in both
@@ -279,6 +294,109 @@ def _torch_backend_intrinsics_enabled(spec: str | None) -> frozenset[str]:
         raise ValueError(
             f"unsupported torch backend intrinsics target in {spec!r}; expected "
             "'codegen2-torch:intrinsic[,intrinsic...]'"
+        )
+    return enabled
+
+
+def load_jax_model(
+    axon_path: Path | str,
+    *,
+    checkpoint_dir: Path | str | None = None,
+    dtype: str = "float32",
+    optimize_graph: bool = True,
+    optimize_ast: bool = True,
+    backend_intrinsics: str | None = JAX_INTRINSICS_SPEC,
+    param_devices: Sequence[str] | None = None,
+    emit_profile: str = "inference",
+) -> Any:
+    """Compile a materialized ``.axon`` file and instantiate the JAX model.
+
+    Mirrors ``load_torch_model`` with the JAX emitter and the torch-CPU ->
+    JAX weight-conversion path the generated class owns. The backend choice
+    lives in compilation: the graph is lowered with JAX intrinsics and emitted
+    by ``codegen2-jax`` — this is a separate compile of the same source, not a
+    torch model re-wrapped at load time.
+
+    ``emit_profile="serving"`` produces the fleet-runner artifact (paged
+    attention over an engine-owned functional pool, no decode loop) and is
+    paired with the ``__jax_paged_attention`` intrinsic in both directions,
+    exactly like the torch serving path.
+
+    Rope lowers generically and is parity-tested; ``__jax_rope`` is declared
+    but unimplemented, and any spec requesting an unimplemented intrinsic is
+    rejected here instead of emitted as a model that raises on first forward.
+
+    ``param_devices`` places the converted parameters (a sequence of JAX
+    device strings such as ``("cuda:0",)``; ``None`` keeps JAX's default
+    placement, matching the harness's ``AXON_JAX_PARAM_DEVICES`` handling).
+    """
+    if emit_profile not in _VALID_EMIT_PROFILES:
+        raise ValueError(
+            f"emit_profile must be one of {sorted(_VALID_EMIT_PROFILES)}, got {emit_profile!r}"
+        )
+    enabled = _jax_backend_intrinsics_enabled(backend_intrinsics)
+    unimplemented = sorted(enabled - _JAX_IMPLEMENTED_INTRINSICS)
+    if unimplemented:
+        raise ValueError(
+            "codegen2-jax intrinsics not implemented by the emitter: "
+            f"{', '.join(unimplemented)} (requested in {backend_intrinsics!r}). "
+            "Emitting them would produce a model that raises at runtime; the "
+            "loader refuses instead. Implemented JAX intrinsics: "
+            f"{sorted(_JAX_IMPLEMENTED_INTRINSICS)}."
+        )
+    serving_paged = "__jax_paged_attention" in enabled
+    if serving_paged != (emit_profile == "serving"):
+        raise ValueError(
+            "the __jax_paged_attention intrinsic and emit_profile='serving' are a "
+            f"paired opt-in: intrinsic enabled={serving_paged}, emit_profile={emit_profile!r}. "
+            "The paged kernel is never injected implicitly, and the serving profile is "
+            "never emitted without it."
+        )
+    path = Path(axon_path).resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Axon model file not found: {path}")
+
+    graph_program, model_config = _compile_graph_program(
+        path,
+        checkpoint_dir=checkpoint_dir,
+        optimize_ast=optimize_ast,
+        optimize_graph=optimize_graph,
+        backend_intrinsics=backend_intrinsics,
+    )
+
+    from synapse.axon.codegen2_jax import emit_model_code_from_graph_ir as emit_jax
+
+    class_name = _class_name_for(path, suffix="Jax")
+    code = emit_jax(
+        graph_program,
+        class_name=class_name,
+        model_config=model_config,
+        # `profile` is the optional timing-profiler flag and must stay False.
+        profile=False,
+        emit_profile=emit_profile,
+    )
+    model_cls = _exec_generated_class(code, class_name)
+
+    checkpoint = Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
+    shards = resolve_safetensors_paths(checkpoint)
+    # Same CPU torch state dict the harness feeds its codegen2-jax path; the
+    # generated class owns the torch -> JAX conversion and placement.
+    state_dict = _load_torch_state_dict(shards, device="cpu", dtype=dtype)
+    return model_cls.from_state_dict(state_dict, param_devices=param_devices).eval()
+
+
+
+def _jax_backend_intrinsics_enabled(spec: str | None) -> frozenset[str]:
+    """The JAX intrinsics a loader-level spec enables (empty when none)."""
+    if spec is None:
+        return frozenset()
+    from synapse.axon.graph_ir.optimize import _parse_backend_intrinsics
+
+    target, enabled = _parse_backend_intrinsics(spec)
+    if target is None or target != "codegen2-jax":
+        raise ValueError(
+            f"unsupported JAX backend intrinsics target in {spec!r}; expected "
+            "'codegen2-jax:intrinsic[,intrinsic...]'"
         )
     return enabled
 

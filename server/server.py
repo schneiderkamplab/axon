@@ -25,7 +25,9 @@ decoder (or raw argmax on request).
 Dynamic batching: session mode interleaves concurrent requests through a
 bounded semaphore (each request streams its own decode over shared weights);
 fleet mode batches them inside the engine — the semaphore only bounds HTTP
-worker threads, not engine batching.
+worker threads, not engine batching. Encoder mode drains concurrent classify
+requests into real batches inside the engine (the concurrency cap does not
+apply to it), so its batching is only as good as the arrival concurrency.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import json
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
@@ -91,9 +94,14 @@ def _params_from_body(body: dict[str, Any]) -> GenerateParams:
 class _ServeState:
     """Shared server state: one engine, a concurrency cap, request bookkeeping.
 
-    ``kind`` is ``"generation"`` or ``"token_classification"``; the two kinds
-    are mutually exclusive per server — a classifier never populates
-    ``session`` and a generator never populates ``classify``.
+    ``kind`` is ``"generation"`` or ``"token_classification"``. For the
+    session engine the two are mutually exclusive per server — a classifier
+    never populates ``session`` and a generator never populates ``classify``;
+    the encoder engine populates ``session`` with a batched token-classification
+    engine (``classify`` stays ``None`` and ``/v1/classify`` takes the pooling
+    contract). ``per_request_slots`` is False for engines that batch internally
+    (the encoder engine): the semaphore would serialize the very requests the
+    engine is trying to batch.
     """
 
     _TASK_NAMES = {
@@ -110,6 +118,7 @@ class _ServeState:
         kind: str = "generation",
         classify: Any | None = None,
         parsers: ParserSpec | None = None,
+        per_request_slots: bool = True,
     ) -> None:
         self.session = session
         self.model_name = model_name
@@ -118,6 +127,7 @@ class _ServeState:
         self.kind = kind
         self.classify = classify
         self.parsers = parsers
+        self.per_request_slots = bool(per_request_slots)
 
     @property
     def task(self) -> str:
@@ -299,25 +309,64 @@ class _Handler(BaseHTTPRequestHandler):
         if not texts:
             self._send_error(400, "'input' must contain at least one text")
             return
-        decoder = body.get("decoder", "viterbi")
-        if decoder not in ("viterbi", "argmax"):
-            self._send_error(400, "'decoder' must be 'viterbi' or 'argmax'")
+        if self.state.classify is not None:
+            decoder = body.get("decoder", "viterbi")
+            if decoder not in ("viterbi", "argmax"):
+                self._send_error(400, "'decoder' must be 'viterbi' or 'argmax'")
+                return
+            max_length = body.get("max_length")
+            if max_length is not None and not isinstance(max_length, int):
+                self._send_error(400, "'max_length' must be an integer")
+                return
+        elif body.get("decoder") is not None or body.get("max_length") is not None:
+            self._send_error(
+                400,
+                "the batched encoder engine has no label decoder; 'decoder' and "
+                "'max_length' apply to the session engine's classify path",
+            )
             return
-        max_length = body.get("max_length")
-        if max_length is not None and not isinstance(max_length, int):
-            self._send_error(400, "'max_length' must be an integer")
+        gate = self.state.slots if self.state.per_request_slots else nullcontext()
+        with gate:
+            try:
+                if self.state.classify is not None:
+                    results = self.state.classify.classify(
+                        texts, decoder=decoder, max_length=max_length
+                    )
+                else:
+                    outputs = self.state.session.classify(texts)
+            except ValueError as error:
+                self._send_error(400, str(error))
+                return
+            except Exception as error:  # noqa: BLE001 - convert to HTTP error
+                self._send_error(500, f"{type(error).__name__}: {error}")
+                return
+        if self.state.classify is not None:
+            total = sum(int(item["usage"]["input_tokens"]) for item in results)
+            self._send_json(
+                {
+                    "object": "list",
+                    "model": self.state.model_name,
+                    "data": [
+                        {"index": index, **result} for index, result in enumerate(results)
+                    ],
+                    "usage": {"input_tokens": total},
+                }
+            )
             return
-        with self.state.slots:
-            results = self.state.classify.classify(texts, decoder=decoder, max_length=max_length)
-        total = sum(int(item["usage"]["input_tokens"]) for item in results)
+        # Batched encoder engine: vLLM /pooling-style payload of per-token
+        # class-probability rows.
+        prompt_tokens = 0
+        data = []
+        for index, rows in enumerate(outputs):
+            prompt_tokens += len(rows)
+            data.append({"index": index, "object": "pooling", "data": rows})
         self._send_json(
             {
+                "id": f"pool-{uuid.uuid4().hex[:24]}",
                 "object": "list",
                 "model": self.state.model_name,
-                "data": [
-                    {"index": index, **result} for index, result in enumerate(results)
-                ],
-                "usage": {"input_tokens": total},
+                "data": data,
+                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
             }
         )
 
@@ -436,6 +485,43 @@ def _fleet_session(
     )
 
 
+def _encoder_session(
+    axon_path: Path,
+    *,
+    checkpoint_dir: Path | str | None,
+    dtype: str | None,
+    device: str | None = None,
+    max_batch_size: int | None = None,
+    max_batch_wait_ms: int | None = None,
+    backend: str = "torch",
+) -> Any:
+    """Build the batched encoder engine over an inference-profile artifact."""
+    from .encoder import EncoderSession
+    from .loading import default_checkpoint_dir
+
+    if backend not in ("torch", "jax"):
+        raise ValueError(
+            f"unknown encoder backend {backend!r}; expected 'torch' or 'jax'"
+        )
+    path = Path(axon_path)
+    checkpoint = (
+        Path(checkpoint_dir).resolve() if checkpoint_dir else default_checkpoint_dir(path)
+    )
+    # dtype resolution mirrors the session engine: torch keeps its bfloat16
+    # default, jax defaults to the CPU-safe float32 (pass --dtype float16 for
+    # the fast path on cuda).
+    dtype = dtype or ("bfloat16" if backend == "torch" else "float32")
+    return EncoderSession.from_axon(
+        path,
+        checkpoint_dir=checkpoint,
+        dtype=dtype,
+        device=device or "cpu",
+        max_batch_size=max_batch_size or 8,
+        max_batch_wait_s=(max_batch_wait_ms or 20) / 1000.0,
+        backend=backend,
+    )
+
+
 def serve(
     axon_path: Path | str,
     *,
@@ -453,6 +539,8 @@ def serve(
     pool_memory_fraction: float | None = None,
     kv_kernel: str | None = None,
     backend: str = "mlx",
+    max_batch_size: int | None = None,
+    max_batch_wait_ms: int | None = None,
     reasoning_parser: str | None = None,
     tool_call_parser: str | None = None,
 ) -> None:
@@ -460,7 +548,11 @@ def serve(
 
     ``engine="session"`` builds the per-request Session shim; ``engine="fleet"``
     builds the continuous-batching FleetSession over the paged serving
-    artifact. A checkpoint whose metadata marks it a token classifier
+    artifact; ``engine="encoder"`` builds the batched token-classification
+    engine over the inference-profile artifact (backend torch eager, or jax
+    with bucketed shape warmup) and serves ``/v1/classify`` with the
+    pooling-style per-token probability contract. A checkpoint whose metadata
+    marks it a token classifier
     (``id2label``; see ``server.classify``) serves ``/v1/classify`` through the
     session engine instead — the fleet engine rejects it, since it decodes
     autoregressively. ``dtype`` resolution is per engine: MLX session float16,
@@ -507,6 +599,55 @@ def serve(
             kv_kernel=kv_kernel,
         )
         state = _ServeState(session, model_name, max_concurrency, parsers=parsers)
+    elif engine == "encoder":
+        if backend == "mlx":
+            # The session engine's default; the encoder engine resolves its
+            # own documented default (torch eager).
+            backend = "torch"
+        if backend not in ("torch", "jax"):
+            raise ValueError(
+                f"unknown encoder backend {backend!r}: the encoder engine "
+                "compiles 'torch' (eager) or 'jax' (codegen2-jax inference "
+                "profile with bucketed shape warmup)"
+            )
+        fleet_only = (
+            max_model_len is not None or max_num_seqs is not None
+            or num_kvcache_blocks is not None or pool_memory_fraction is not None
+            or kv_kernel is not None
+        )
+        if fleet_only:
+            raise ValueError(
+                "--max-model-len / --max-num-seqs / --num-kvcache-blocks / "
+                "--pool-memory-fraction / --kv-kernel apply to the fleet engine; "
+                "the encoder engine batches plain forwards and has no KV pool"
+            )
+        if max_batch_size is not None and int(max_batch_size) < 1:
+            raise ValueError(f"--max-batch-size must be >= 1, got {max_batch_size}")
+        session = _encoder_session(
+            Path(axon_path),
+            checkpoint_dir=checkpoint_dir,
+            dtype=dtype,
+            device=device,
+            max_batch_size=max_batch_size,
+            max_batch_wait_ms=max_batch_wait_ms,
+            backend=backend,
+        )
+        if warm_compile:
+            warm_t0 = time.perf_counter()
+            shapes = session.warmup()
+            if shapes:
+                print(
+                    f"axon-serve: encoder warmup finished in "
+                    f"{time.perf_counter() - warm_t0:.1f}s ({shapes} jax shapes)"
+                )
+        state = _ServeState(
+            session,
+            model_name,
+            max_concurrency,
+            kind="token_classification",
+            parsers=parsers,
+            per_request_slots=False,
+        )
     elif engine == "session":
         if device is not None and backend != "torch":
             raise ValueError(
@@ -556,7 +697,7 @@ def serve(
             state = _ServeState(session, model_name, max_concurrency, parsers=parsers)
     else:
         raise ValueError(
-            f"unknown engine {engine!r}: expected 'session' or 'fleet'"
+            f"unknown engine {engine!r}: expected 'session', 'fleet' or 'encoder'"
         )
 
     handler = type("_BoundHandler", (_Handler,), {"state": state})
@@ -581,22 +722,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--axon", required=True, help="Path to a materialized .axon model file")
     parser.add_argument(
         "--engine",
-        choices=("session", "fleet"),
+        choices=("session", "fleet", "encoder"),
         default="session",
-        help="session: per-request decode shim; fleet: continuous batching over the paged artifact",
+        help="session: per-request decode shim; fleet: continuous batching over the paged artifact; encoder: batched token-classification forwards (POST /v1/classify)",
     )
     parser.add_argument("--checkpoint", default=None, help="HF checkpoint dir (default: models/<family>)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-concurrency", type=int, default=2)
     parser.add_argument("--dtype", default=None, help="float16 on MLX, float32 on torch by default")
-    parser.add_argument("--backend", choices=["mlx", "torch"], default="mlx", help="session engine backend (default mlx; torch requires --device)")
+    parser.add_argument("--backend", choices=["mlx", "torch", "jax"], default="mlx", help="session engine backend (default mlx; torch requires --device). encoder engine backend: 'torch' (default, eager) or 'jax' (codegen2-jax inference profile with bucketed shape warmup)")
     parser.add_argument("--device", default=None, help="torch device for the fleet engine (default cpu)")
     parser.add_argument("--max-model-len", type=int, default=None, help="fleet: maximum sequence length (default: 4096, capped by the checkpoint)")
     parser.add_argument("--max-num-seqs", type=int, default=None, help="fleet: maximum concurrent sequences in the engine (default 512)")
     parser.add_argument("--num-kvcache-blocks", type=int, default=None, help="fleet: KV pool blocks (default: sized from device memory minus weights)")
     parser.add_argument("--pool-memory-fraction", type=float, default=None, help="fleet: fraction of the device's recommended memory for weights + KV pool (default 0.6)")
     parser.add_argument("--kv-kernel", choices=["torch", "metal"], default=None, help="fleet: decode-attention kernel over the paged pool (default torch; metal = fused Metal kernel, mps + bf16/f32 pools + power-of-two block size)")
+    parser.add_argument("--max-batch-size", type=int, default=None, help="encoder: requests batched per forward (default 8)")
+    parser.add_argument("--max-batch-wait-ms", type=int, default=None, help="encoder: how long the first queued request waits for company before the batch is closed (default 20)")
     parser.add_argument("--reasoning-parser", default=None, help="reasoning output format to parse (e.g. think); default: none (raw text)")
     parser.add_argument("--tool-call-parser", default=None, help="tool-call output format to parse (e.g. hermes); default: none (raw text)")
     parser.add_argument("--no-warm-compile", action="store_true")
@@ -612,6 +755,8 @@ def main(argv: list[str] | None = None) -> None:
         warm_compile=not args.no_warm_compile,
         device=args.device,
         backend=args.backend,
+        max_batch_size=args.max_batch_size,
+        max_batch_wait_ms=args.max_batch_wait_ms,
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,
         num_kvcache_blocks=args.num_kvcache_blocks,
