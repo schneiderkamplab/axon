@@ -5,10 +5,10 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from ..ast import TypeBool, TypeDim, TypeFloat, TypeInt, TypeOptional
+from ..ast import TypeBool, TypeDim, TypeFloat, TypeInt, TypeOptional, TypeTensor
 from ..codegen2_common import normalize_primitive_op
 from ..codegen2_torch.core import _DirectTorchEmitter, graph_main_output_names
-from ..graph_ir import GraphProgram, validate_graph_program
+from ..graph_ir import GraphProgram, graph_operand_type, validate_graph_program
 
 SHARED_COMMON_PRIMITIVES: frozenset[str] = frozenset({
     "params_param",
@@ -96,6 +96,7 @@ SUPPORTED_MLX_PRIMITIVES: frozenset[str] = frozenset({
     "cumsum",
     "_mlx_sdpa",
     "_mlx_sdpa_banded",
+    "_mlx_sdpa_band",
     "_mlx_rope",
     "_mlx_rmsnorm_scaled",
     "_mlx_expert_swiglu_ffn",
@@ -240,7 +241,7 @@ def _inject_compiled_helpers(code: str) -> str:
 
 
 class _DirectMlxEmitter(_DirectTorchEmitter):
-    _MLX_CACHE_UPDATE_MODULES: frozenset[str] = frozenset({"Cache.update", "Cache.update_kv"})
+    _MLX_CACHE_UPDATE_MODULES: frozenset[str] = frozenset({"Cache.update", "Cache.update_kv", "Cache.update_keep"})
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -282,6 +283,13 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         )
 
     def _emit_module(self, lines: list[str], module: Any) -> None:
+        if module.name == "Cache.update_keep":
+            # A literal keep is folded into the module, whose body then slices by itself.
+            if any(value.name == "keep" for value in module.inputs):
+                self._emit_cache_update_keep_module(lines, module)
+            else:
+                super()._emit_module(lines, module)
+            return
         if module.name in self._MLX_CACHE_UPDATE_MODULES:
             self._emit_cache_update_module(lines, module)
             return
@@ -291,18 +299,9 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add = self._add
         method_name = self.method_names[module.name]
         add(lines, 4, f"def {method_name}(self, past=None, k=None, v=None, key_length=None):")
-        add(lines, 8, "_model_dtype = next(iter(self._flat_tensors.values())).dtype if self._flat_tensors else mx.bfloat16")
-        add(lines, 8, "if k.dtype != _model_dtype:")
-        add(lines, 12, "k = k.astype(_model_dtype)")
-        add(lines, 8, "if v.dtype != _model_dtype:")
-        add(lines, 12, "v = v.astype(_model_dtype)")
-        add(lines, 8, "if self._use_kv_cache and isinstance(past, _KVCache):")
-        add(lines, 12, "_keys, _values = past.update_and_fetch(k, v)")
-        add(lines, 12, "return ((_keys, _values, past),)")
-        add(lines, 8, "if self._use_kv_cache and past is None:")
-        add(lines, 12, "_kvc = _KVCache()")
-        add(lines, 12, "_keys, _values = _kvc.update_and_fetch(k, v)")
-        add(lines, 12, "return ((_keys, _values, _kvc),)")
+        self._emit_cache_update_cast(lines)
+        add(lines, 8, "if self._use_kv_cache:")
+        add(lines, 12, "return (_kv_cache_update(past, k, v),)")
         add(lines, 8, "if past is None:")
         add(lines, 12, "return ((k, v, (k, v)),)")
         add(lines, 8, "_k_past, _v_past = past")
@@ -310,6 +309,36 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "_v_all = self._concat(_v_past, v, dim=-2)")
         add(lines, 8, "return ((_k_all, _v_all, (_k_all, _v_all)),)")
         add(lines, 4, "")
+
+    def _emit_cache_update_keep_module(self, lines: list[str], module: Any) -> None:
+        """Cache.update_keep: with the stateful cache, a _KVCache (keep=None) or a _RollingKVCache
+        per layer; without it, the builtin's concat (and slice)."""
+        add = self._add
+        method_name = self.method_names[module.name]
+        add(lines, 4, f"def {method_name}(self, past=None, k=None, v=None, keep=None):")
+        self._emit_cache_update_cast(lines)
+        add(lines, 8, "if self._use_kv_cache:")
+        add(lines, 12, "if keep is None:")
+        add(lines, 16, "return (_kv_cache_update(past, k, v),)")
+        add(lines, 12, "return (_rolling_kv_cache_update(past, k, v, int(keep)),)")
+        add(lines, 8, "if past is None:")
+        add(lines, 12, "_k_all, _v_all = k, v")
+        add(lines, 8, "else:")
+        add(lines, 12, "_k_all = self._concat(past[0], k, dim=-2)")
+        add(lines, 12, "_v_all = self._concat(past[1], v, dim=-2)")
+        add(lines, 8, "if keep is None:")
+        add(lines, 12, "return ((_k_all, _v_all, (_k_all, _v_all)),)")
+        add(lines, 8, "_start = max(_k_all.shape[-2] - int(keep), 0)")
+        add(lines, 8, "return ((_k_all, _v_all, (_k_all[..., _start:, :], _v_all[..., _start:, :])),)")
+        add(lines, 4, "")
+
+    def _emit_cache_update_cast(self, lines: list[str]) -> None:
+        add = self._add
+        add(lines, 8, "_model_dtype = next(iter(self._flat_tensors.values())).dtype if self._flat_tensors else mx.bfloat16")
+        add(lines, 8, "if k.dtype != _model_dtype:")
+        add(lines, 12, "k = k.astype(_model_dtype)")
+        add(lines, 8, "if v.dtype != _model_dtype:")
+        add(lines, 12, "v = v.astype(_model_dtype)")
 
     def _detect_codegen_arch(self) -> dict[str, Any]:
         """Detect architecture features from graph IR at codegen time.
@@ -749,15 +778,11 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
 
     def _emit_common(self, lines: list[str]) -> None:
         add = self._add
-        add(lines, 4, "def __init__(self, state_dict: dict[str, mx.array], config: dict | None = None, target_dtype=None):")
+        add(lines, 4, "def __init__(self, state_dict: dict[str, mx.array], config: dict | None = None, target_dtype=None, quantization=None):")
         add(lines, 8, "super().__init__()")
         add(lines, 8, "object.__setattr__(self, '_flat_tensors', {})")
         add(lines, 8, "object.__setattr__(self, '_path_cache', {})")
         add(lines, 8, "object.__setattr__(self, '_param_cache', {})")
-        add(lines, 8, "object.__setattr__(self, '_rope_freqs', {})")
-        add(lines, 8, "object.__setattr__(self, '_rope_inv_freqs', {})")
-        add(lines, 8, "object.__setattr__(self, '_rope_cached_off', None)")
-        add(lines, 8, "object.__setattr__(self, '_rope_cached_sin', None)")
         add(lines, 8, "object.__setattr__(self, '_compiled_fn', None)")
         add(lines, 8, "object.__setattr__(self, '_ff', None)")
         add(lines, 8, "object.__setattr__(self, '_use_kv_cache', True)")
@@ -767,14 +792,14 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "object.__setattr__(self, '_profile_enabled', False)")
         add(lines, 8, "object.__setattr__(self, '_profile_records', {})")
         add(lines, 8, "object.__setattr__(self, '_symbols', {})")
-        add(lines, 8, "self.load_state_dict(state_dict, dtype=target_dtype)")
+        add(lines, 8, "self.load_state_dict(state_dict, quantization=quantization, dtype=target_dtype)")
         add(lines, 4, "")
         add(lines, 4, "@classmethod")
-        add(lines, 4, "def from_state_dict(cls, state_dict, *, graph=None, model_config=None, dtype=None):")
-        add(lines, 8, "return cls(state_dict, config=_MODEL_CONFIG if model_config is None else model_config, target_dtype=dtype)")
+        add(lines, 4, "def from_state_dict(cls, state_dict, *, graph=None, model_config=None, dtype=None, quantization=None):")
+        add(lines, 8, "return cls(state_dict, config=_MODEL_CONFIG if model_config is None else model_config, target_dtype=dtype, quantization=quantization)")
         add(lines, 4, "")
         add(lines, 4, "@classmethod")
-        add(lines, 4, "def from_safetensors(cls, safetensors_files, *, model_config=None, dtype=None):")
+        add(lines, 4, "def from_safetensors(cls, safetensors_files, *, model_config=None, dtype=None, quantization=None):")
         add(lines, 8, "state_dict = {}")
         add(lines, 8, "import torch")
         add(lines, 8, "target = cls._dtype_from_name(dtype) if dtype else None")
@@ -790,6 +815,8 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 12, "if key.endswith('.int8') and f\"{key[: -len('.int8')]}.scale\" in raw:")
         add(lines, 16, "quant_keys.add(key)")
         add(lines, 16, "quant_keys.add(f\"{key[: -len('.int8')]}.scale\")")
+        add(lines, 8, "for base in cls._mlx_quantized_bases(raw):")
+        add(lines, 12, "quant_keys.update((f'{base}.weight', f'{base}.scales', f'{base}.biases'))")
         add(lines, 8, "for key, t in raw.items():")
         add(lines, 12, "if t.dtype == torch.bfloat16:")
         add(lines, 16, "arr = mx.array(t.float().numpy()).astype(mx.bfloat16)")
@@ -798,7 +825,7 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 12, "if target is not None and key not in quant_keys:")
         add(lines, 16, "arr = arr.astype(target)")
         add(lines, 12, "state_dict[key] = arr")
-        add(lines, 8, "return cls(state_dict, config=_MODEL_CONFIG if model_config is None else model_config, target_dtype=dtype)")
+        add(lines, 8, "return cls(state_dict, config=_MODEL_CONFIG if model_config is None else model_config, target_dtype=dtype, quantization=quantization)")
         add(lines, 4, "")
         self._emit_load_state_dict(lines)
         add(lines, 4, "")
@@ -912,10 +939,32 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 16, "del state_dict[scale_key]")
         add(lines, 8, "return state_dict")
         add(lines, 4, "")
+        add(lines, 4, "@staticmethod")
+        add(lines, 4, "def _mlx_quantized_bases(state_dict):")
+        add(lines, 8, "# mlx.nn.quantize layout: a uint32 '<base>.weight' with '<base>.scales' and '<base>.biases'.")
+        add(lines, 8, "bases = (str(key)[: -len('.scales')] for key in state_dict if str(key).endswith('.scales'))")
+        add(lines, 8, "return [base for base in bases if 'uint32' in str(getattr(state_dict.get(f'{base}.weight'), 'dtype', ''))]")
+        add(lines, 4, "")
+        add(lines, 4, "def _materialize_mlx_quantized(self, state_dict, bases, quantization):")
+        add(lines, 8, "# Moves the layout to the keys _quantized_matmul and _quantized_embedding read.")
+        add(lines, 8, "if not bases:")
+        add(lines, 12, "raise ValueError('quantization was given, but the state has no quantized weights')")
+        add(lines, 8, "object.__setattr__(self, '_quant_group_size', int(quantization['group_size']))")
+        add(lines, 8, "object.__setattr__(self, '_quant_bits', int(quantization['bits']))")
+        add(lines, 8, "for base in bases:")
+        add(lines, 12, "key = f'{base}.weight'")
+        add(lines, 12, "state_dict[f'{key}.int8'] = state_dict.pop(key)")
+        add(lines, 12, "state_dict[f'{key}.scale'] = state_dict.pop(f'{base}.scales')")
+        add(lines, 12, "state_dict[f'{key}.qbias'] = state_dict.pop(f'{base}.biases')")
+        add(lines, 8, "return state_dict")
+        add(lines, 4, "")
         add(lines, 4, "_compose_path = staticmethod(_common_compose_path)")
         add(lines, 4, "_render_path = staticmethod(_common_render_path)")
         add(lines, 4, "_require_value = staticmethod(_common_require_value)")
         add(lines, 4, "")
+        # The tables are applied as given: no frequencies or positions are recovered from them
+        # and nothing is cached across calls, so tables of different thetas or offsets that
+        # share a head dim stay independent. One compiled kernel per rotation.
         add(lines, 4, "def _mlx_rope_apply(self, x, sin, cos, traditional=False):")
         add(lines, 8, "dim = x.shape[-1]")
         add(lines, 8, "half = dim // 2")
@@ -997,6 +1046,13 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "result = _common_required_state_value(self._flat_tensors, path)")
         add(lines, 8, "self._param_cache[path] = result")
         add(lines, 8, "return result")
+        add(lines, 4, "")
+        add(lines, 4, "def _rmsnorm_scaled(self, x, scale, eps):")
+        add(lines, 8, "# The fused kernel requires a feature vector; preserve other")
+        add(lines, 8, "# broadcasting and low-precision rounding with separate operations.")
+        add(lines, 8, "if x.dtype == mx.float32 and scale.dtype == mx.float32 and scale.ndim == 1 and scale.shape[0] == x.shape[-1]:")
+        add(lines, 12, "return mx.fast.rms_norm(x, scale, float(eps))")
+        add(lines, 8, "return mx.fast.rms_norm(x, None, float(eps)) * scale")
         add(lines, 4, "")
         add(lines, 4, "def _optional_param(self, path):")
         add(lines, 8, "cached = self._param_cache.get(path)")
@@ -1180,14 +1236,19 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "except AttributeError:")
         add(lines, 12, "object.__setattr__(self, name, module)")
         add(lines, 8, "return module")
+        add(lines, 4, "def _quantized_embedding(self, key, ids):")
+        add(lines, 8, "tensors = self._flat_tensors")
+        add(lines, 8, "return mx.dequantize(tensors[f'{key}.int8'][ids], scales=tensors[f'{key}.scale'][ids], biases=tensors[f'{key}.qbias'][ids], group_size=self._quant_group_size, bits=self._quant_bits)")
         add(lines, 4, "")
         add(lines, 4, "def _embedding(self, base, ids):")
-        add(lines, 8, "weight = self._param(self._compose_path(base, 'weight'))")
         add(lines, 8, "if not isinstance(ids, mx.array):")
         add(lines, 12, "ids = self._to_mlx(ids, mx.int64)")
         add(lines, 8, "elif ids.dtype not in (mx.int64, mx.int32):")
         add(lines, 12, "ids = ids.astype(mx.int64)")
-        add(lines, 8, "return weight[ids]")
+        add(lines, 8, "key = str(self._compose_path(base, 'weight')).lstrip('@')")
+        add(lines, 8, "if f'{key}.int8' in self._flat_tensors:")
+        add(lines, 12, "return self._quantized_embedding(key, ids)")
+        add(lines, 8, "return self._param(self._compose_path(base, 'weight'))[ids]")
         add(lines, 4, "")
         add(lines, 4, "@staticmethod")
         add(lines, 4, "def _concat(*args, dim=None):")
@@ -1276,7 +1337,7 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "biases = self._flat_tensors.get(qbias_key)")
         add(lines, 8, "if biases is None:")
         add(lines, 12, "biases = mx.zeros(scales.shape, dtype=scales.dtype)")
-        add(lines, 8, "result = mx.quantized_matmul(x, q_weight, scales, biases=biases, transpose=transpose, group_size=64, bits=8)")
+        add(lines, 8, "result = mx.quantized_matmul(x, q_weight, scales, biases=biases, transpose=transpose, group_size=self._quant_group_size, bits=self._quant_bits)")
         add(lines, 8, "if bias is not None:")
         add(lines, 12, "result = result + bias")
         add(lines, 8, "return result")
@@ -1339,6 +1400,18 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         add(lines, 8, "hidden = (mx.sigmoid(gate) * gate) * up")
         add(lines, 8, "return self._expert_linear(down_weight_path, hidden, expert_idx, bias=False, transpose=transpose, weight_leaf='')")
         add(lines, 4, "")
+        add(lines, 4, "def _sdpa_band(self, q, k, v, padding_mask, window, causal):")
+        add(lines, 8, '"""Attention over a band keep mask, without the dense mask (see _band_mask, _sdpa_band_blocked)."""')
+        add(lines, 8, "Q, K = q.shape[2], k.shape[2]")
+        add(lines, 8, "if padding_mask is not None and padding_mask.shape[1] < K:")
+        add(lines, 12, """raise ValueError(f"padding mask of {padding_mask.shape[1]} entries for {K} keys")""")
+        add(lines, 8, "scale = 1.0 / (q.shape[-1] ** 0.5)")
+        add(lines, 8, "pad = None if padding_mask is None else padding_mask[:, padding_mask.shape[1] - K:].astype(mx.bool_)")
+        add(lines, 8, "if window is not None and Q == K and k.shape[1] == q.shape[1] and Q >= _BAND_BLOCKED_MIN_LENGTH and Q > 4 * int(window):")
+        add(lines, 12, "return _sdpa_band_blocked(q, k, v, pad, int(window), bool(causal), scale)")
+        add(lines, 8, "mask = _band_mask(Q, K, None if window is None else int(window), bool(causal), pad)")
+        add(lines, 8, "return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)")
+        add(lines, 4, "")
         add(lines, 4, "def _sdpa_banded(self, q, k, v, band_idx, keep, scale, sinks):")
         add(lines, 8, "S = band_idx.shape[0]")
         add(lines, 8, "k_range = mx.arange(S, dtype=band_idx.dtype)")
@@ -1391,8 +1464,18 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
 
     def _emit_load_state_dict(self, lines: list[str]) -> None:
         add = self._add
-        add(lines, 4, "def load_state_dict(self, state_dict, *, quantize=False, quantized=False, dtype=None):")
-        add(lines, 8, "if quantized:")
+        add(lines, 4, "def load_state_dict(self, state_dict, *, quantize=False, quantized=False, quantization=None, dtype=None):")
+        add(lines, 8, "object.__setattr__(self, '_quantized', False)")
+        add(lines, 8, "object.__setattr__(self, '_quant_group_size', 64)")
+        add(lines, 8, "object.__setattr__(self, '_quant_bits', 8)")
+        add(lines, 8, "self._param_cache.clear()")
+        add(lines, 8, "bases = self._mlx_quantized_bases(state_dict)")
+        add(lines, 8, "if quantization is not None:")
+        add(lines, 12, "state_dict = self._materialize_mlx_quantized(dict(state_dict), bases, quantization)")
+        add(lines, 12, "quantized = True")
+        add(lines, 8, "elif bases:")
+        add(lines, 12, "raise ValueError(f'{bases[0]} is an mlx.nn.quantize weight: pass quantization=')")
+        add(lines, 8, "elif quantized:")
         add(lines, 12, "state_dict = self._materialize_int8_quantized(dict(state_dict))")
         add(lines, 8, "else:")
         add(lines, 12, "state_dict = self._materialize_int8_aliases(dict(state_dict))")
@@ -1425,6 +1508,8 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
                 add(lines, 12, f"w = tensors['{weight_key}']")
                 add(lines, 12, f"module = self._bind_static_module('_{safe}', nn.Embedding(w.shape[0], w.shape[1]))")
                 add(lines, 12, "module.weight = w")
+                add(lines, 8, f"elif '{weight_key}.int8' in tensors:")
+                add(lines, 12, f"self._bind_static_module('_{safe}', lambda ids: self._quantized_embedding('{weight_key}', ids))")
                 add(lines, 8, "")
             elif op_type in ("layernorm", "rmsnorm"):
                 add(lines, 8, f"if '{weight_key}' in tensors:")
@@ -1731,6 +1816,10 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
                     b_expr = f"self._optional_param(self._compose_path({args[0]}, {bias_leaf}))"
                 else:
                     b_expr = f"self._optional_param({bias_leaf})"
+                if bias != "True":
+                    # A runtime bias flag must gate the lookup: a false flag means no bias,
+                    # even if the state holds one.
+                    b_expr = f"({b_expr} if bool({bias}) else None)"
                 return f"self._linear_matmul({path_expr}, {args[1]}, bias={b_expr}, transpose=bool({transpose}))"
             return (
                 f"(lambda _w, _b: "
@@ -1783,6 +1872,10 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
                 f"{args[0]}, {args[1]}, {args[2]}, "
                 f"mask={args[3]}, scale={scale})"
             )
+        if primitive == "_mlx_sdpa_band":
+            if len(args) < 6:
+                raise ValueError("__mlx_sdpa_band expects q, k, v, padding_mask, window, causal")
+            return f"self._sdpa_band({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]}, {args[5]})"
         if primitive == "_mlx_sdpa_banded":
             if len(args) < 7:
                 raise ValueError("__mlx_sdpa_banded expects q, k, v, band_idx, keep, scale, sink_logits")
@@ -1809,8 +1902,10 @@ class _DirectMlxEmitter(_DirectTorchEmitter):
         if primitive == "_mlx_rmsnorm_scaled":
             x = args[0]
             scale = args[1]
+            if not isinstance(graph_operand_type(node.inputs[1]), TypeTensor):
+                scale = f"self._param({scale})"
             eps = args[2]
-            return f"mx.fast.rms_norm({x}, self._param({scale}), float({eps}))"
+            return f"self._rmsnorm_scaled({x}, {scale}, {eps})"
         if primitive == "tensor_like":
             dtype = args[2] if len(args) > 2 else "None"
             return f"({args[0]}.astype(self._dtype_from_name({dtype}) or {args[1]}.dtype) if isinstance({args[0]}, mx.array) else mx.array({args[0]}, dtype=(self._dtype_from_name({dtype}) or {args[1]}.dtype)))"
@@ -2064,6 +2159,88 @@ def emit_model_code_from_graph_ir(
             f"_MODEL_CONFIG = {model_config!r}",
             f'_EMIT_PROFILE = {emit_profile!r}',
             "",
+            "@mx.compile",
+            "def _rope_rotate_half(x, sin, cos):",
+            '    """Positions.rope_apply_factors (non-interleaved): x * cos + rotate_half(x) * sin."""',
+            "    half = x.shape[-1] // 2",
+            "    rotated = mx.concatenate([-x[..., half:], x[..., :half]], axis=-1)",
+            "    return (x * cos + rotated * sin).astype(x.dtype)",
+            "",
+            "@mx.compile",
+            "def _rope_rotate_interleaved(x, sin, cos):",
+            '    """Positions.rope_apply_factors (interleaved): each (even, odd) pair becomes (-odd, even)."""',
+            "    pairs = x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2)",
+            "    rotated = mx.stack([-pairs[..., 1], pairs[..., 0]], axis=-1).reshape(x.shape)",
+            "    return (x * cos + rotated * sin).astype(x.dtype)",
+            "",
+            "import functools as _functools",
+            "import numpy as _np",
+            "",
+            "# Band attention: queries sit at the last Q of K key positions. Below this many",
+            "# queries the dense masked kernel is as fast as the blocked one.",
+            "_BAND_BLOCKED_MIN_LENGTH = 512",
+            "",
+            "def _band_mask(Q, K, window, causal, pad):",
+            '    """The band keep mask: None when it keeps every key, "causal" when it is exactly MLX\'s',
+            "    causal mask, else a boolean (B or 1, 1, Q, K) mask. Causal windows keep the `window` keys",
+            '    ending at the query, bidirectional ones keys within `window` of it."""',
+            "    need_causal = causal and Q > 1",
+            "    need_window = window is not None and (K > window if causal else K - 1 > window)",
+            "    if pad is None and not need_window:",
+            "        if not need_causal:",
+            "            return None",
+            "        if Q == K:",
+            "            return 'causal'",
+            "    keep = _band_keep(Q, K, window if need_window else None, causal, need_causal)",
+            "    return keep if pad is None else keep & pad[:, None, None, :]",
+            "",
+            "@_functools.lru_cache(maxsize=32)",
+            "def _band_keep(Q, K, window, causal, upper):",
+            '    """The (1, 1, Q, K) band without padding, a constant per shape built once (on the host):',
+            '    keys at or before the query when `upper`, within `window` of it (causal or bidirectional)."""',
+            "    rows = _np.arange(K - Q, K)[:, None]",
+            "    cols = _np.arange(K)[None, :]",
+            "    keep = _np.ones((Q, K), dtype=bool)",
+            "    if upper:",
+            "        keep &= cols <= rows",
+            "    if window is not None:",
+            "        keep &= (cols > rows - window) if causal else (_np.abs(rows - cols) <= window)",
+            "    return mx.array(keep[None, None])",
+            "",
+            "def _sdpa_band_blocked(q, k, v, pad, window, causal, scale):",
+            '    """Windowed self-attention (Q == K) in O(length * window): queries in blocks of `window`,',
+            "    each against the contiguous span of keys its rows can reach (a strided view of the padded",
+            "    keys), with the same band and padding mask inside the span as the dense mask. Equal to the",
+            '    dense masked attention up to summation order."""',
+            "    B, H, L, D = q.shape",
+            "    block = window",
+            "    n = -(-L // block)",
+            "    padded = n * block",
+            "    left = window - 1 if causal else window",
+            "    right = padded - L + (0 if causal else window)",
+            "    span = block + left + (0 if causal else window)",
+            "    total = left + L + right",
+            "    k_pos = mx.arange(n)[:, None] * block - left + mx.arange(span)[None, :]",
+            "    q_pos = mx.arange(n)[:, None] * block + mx.arange(block)[None, :]",
+            "    rel = k_pos[:, None, :] - q_pos[:, :, None]",
+            "    keep = ((rel <= 0) & (rel > -window)) if causal else (mx.abs(rel) <= window)",
+            "    keep = keep & ((k_pos >= 0) & (k_pos < L))[:, None, :]",
+            "    if pad is None:",
+            "        mask = keep[None]",
+            "    else:",
+            "        key_ok = mx.take(mx.pad(pad, [(0, 0), (left, right)]), (k_pos + left).reshape(-1), axis=1)",
+            "        mask = keep[None, None] & key_ok.reshape(B, 1, n, 1, span)",
+            "        mask = mx.broadcast_to(mask, (B, H, n, block, span)).reshape(B * H, n, block, span)",
+            "",
+            "    def windows(x):",
+            "        x = mx.pad(x, [(0, 0), (0, 0), (left, right), (0, 0)])",
+            "        d = x.shape[-1]",
+            "        return mx.as_strided(x, (B * H, n, span, d), (total * d, block * d, d, 1))",
+            "",
+            "    qb = mx.pad(q, [(0, 0), (0, 0), (0, padded - L), (0, 0)]).reshape(B * H, n, block, D)",
+            "    out = mx.fast.scaled_dot_product_attention(qb, windows(k), windows(v), scale=scale, mask=mask)",
+            "    return out.reshape(B, H, padded, out.shape[-1])[:, :, :L]",
+            "",
             "class _KVCache:",
             '    """Pre-allocated KV cache buffer — O(n) vs O(n²) for concatenate."""',
             "    step = 256",
@@ -2102,6 +2279,43 @@ def emit_model_code_from_graph_ir(
             "        if idx == 1: return self._v_view",
             "        raise IndexError(idx)",
             "",
+            "def _kv_cache_update(past, k, v):",
+            '    """Stateful Cache.update: append to the layer\'s _KVCache. A plain (k, v) pair (from a pass',
+            '    without the stateful cache, such as a compiled prefill) seeds a new buffer."""',
+            "    if not isinstance(past, _KVCache):",
+            "        seed, past = past, _KVCache()",
+            "        if seed is not None:",
+            "            past.update_and_fetch(seed[0], seed[1])",
+            "    keys, values = past.update_and_fetch(k, v)",
+            "    return keys, values, past",
+            "",
+            "def _rolling_kv_cache_update(past, k, v, keep):",
+            '    """Stateful Cache.update_keep: as _kv_cache_update, with a _RollingKVCache of `keep` keys."""',
+            "    if not isinstance(past, _RollingKVCache):",
+            "        seed, past = past, _RollingKVCache(keep)",
+            "        if seed is not None:",
+            "            past.update_and_fetch(seed[0], seed[1])",
+            "    keys, values = past.update_and_fetch(k, v)",
+            "    return keys, values, past",
+            "",
+            "class _RollingKVCache:",
+            '    """KV cache of a layer that attends at most `keep` keys back (Cache.update_keep)."""',
+            "    def __init__(self, keep):",
+            "        self.keep = keep",
+            "        self.keys = None",
+            "        self.values = None",
+            "    def update_and_fetch(self, keys, values):",
+            "        if self.keys is not None:",
+            "            keys = mx.concatenate([self.keys, keys], axis=2)",
+            "            values = mx.concatenate([self.values, values], axis=2)",
+            "        start = max(keys.shape[2] - self.keep, 0)",
+            "        self.keys, self.values = keys[:, :, start:], values[:, :, start:]",
+            "        return keys, values",
+            "    def __getitem__(self, idx):",
+            "        if idx == 0: return self.keys",
+            "        if idx == 1: return self.values",
+            "        raise IndexError(idx)",
+            "",
             "def _wrap_kv_cache(new_kv):",
             '    """Convert concatenate-based cache to _KVCache objects."""',
             "    if new_kv is None:",
@@ -2110,6 +2324,9 @@ def emit_model_code_from_graph_ir(
             "    for layer_cache in new_kv:",
             "        if layer_cache is None:",
             "            caches.append(None)",
+            "            continue",
+            "        if isinstance(layer_cache, _RollingKVCache):",
+            "            caches.append(layer_cache)",
             "            continue",
             "        k, v = layer_cache[0], layer_cache[1]",
             "        kvc = _KVCache()",
@@ -2127,6 +2344,8 @@ def emit_model_code_from_graph_ir(
             "            result.append(None)",
             "        elif isinstance(layer, _KVCache):",
             "            result.append((layer._k_view, layer._v_view))",
+            "        elif isinstance(layer, _RollingKVCache):",
+            "            result.append((layer.keys, layer.values))",
             "        else:",
             "            result.append(layer)",
             "    return result",
