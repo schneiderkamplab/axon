@@ -366,6 +366,15 @@ def load_jax_model(
 
     from synapse.axon.codegen2_jax import emit_model_code_from_graph_ir as emit_jax
 
+    if emit_profile != "inference":
+        # This tree's codegen2-jax emitter has no serving profile (the fleet
+        # line's paged-attention artifact lives elsewhere); refusing loudly
+        # here instead of passing an kwarg the emitter does not accept.
+        raise ValueError(
+            f"emit_profile={emit_profile!r} is not available for the jax "
+            "backend on this tree: the codegen2-jax emitter has no serving "
+            "profile; the paged serving artifact lives on the fleet line"
+        )
     class_name = _class_name_for(path, suffix="Jax")
     code = emit_jax(
         graph_program,
@@ -373,7 +382,6 @@ def load_jax_model(
         model_config=model_config,
         # `profile` is the optional timing-profiler flag and must stay False.
         profile=False,
-        emit_profile=emit_profile,
     )
     model_cls = _exec_generated_class(code, class_name)
 
