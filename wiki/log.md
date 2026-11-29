@@ -583,6 +583,45 @@ non-CUDA fallback (grouped_mm takes device `offs=`). Details: `wiki/remote-gates
 "Device→host sync audit"; guard added in `server/tests/test_sync_hygiene.py` (`2dd3200`).
 Local suite 115/115.
 
+## 2026-11-29 — merge of node Fix A+B with the serving-perf ladder; llama.cpp beaten at concurrency
+
+- Merged the node's `feat/axon-server` line (`f66d123d`, Fix A+B compile
+  fixes) into the local serving-perf ladder (`0ca7522`); final merge commit
+  `3a27e5b9`, pushed, node deployed. Resolution principles: server.py = union
+  of both CLIs; optimize.py = intrinsics-set union (`__jax_paged_attention`
+  added to opt-in-only); paged rewrite = ours' dispatcher with theirs'
+  validation machinery; `__mlx_rope` stays opt-in-only (node's deliberate
+  `9196648`); node's `topk sorted=True` emission kept as the better contract
+  (aligned with codegen2_tinygrad), ours' test updated.
+- Merge damage caught by the per-function body audit + AST sweep: truncated
+  trailing `return` in `_rewrite_neutral_fused_qk_norm_rope` (auto-merge
+  spliced a neighbor in), duplicate `_encoder_session` def, duplicate kwargs
+  in `main()`'s `serve()` call (`backend=`, then `max_batch_size=`,
+  `max_batch_wait_ms=` — the second pair surfaced via the 280-model matrix
+  going 100% `OTHER`). Procedure recorded in [decode latency regimes](decode-latency-regimes.md).
+- Validation: node battery 229 passed; 280-model paged matrix = zero
+  regressions vs ours (ours passes 1/271, merged 14 — the delta is
+  loop/MoE/HRM families ours' stricter program never supported; all ladder
+  target families pass). Greedy parity (graph vs eager, exact match) PASS on
+  Qwen2.5-0.5B and Llama-3.2-1B.
+- Benchmarks (RTX PRO 6000, HTTP probes, qwen2.5-0.5B unless noted): probe-256
+  legs — axon f32 362 solo / 885 4-conc vs llama.cpp f32 443/896; axon fp16
+  437/1276; Llama-3.2-1B f32 242/758 vs llama.cpp 249/700. Concurrency sweeps
+  (agg tok/s c1→128): llama.cpp f32 peak 1905 @c32 then degrades; llama.cpp
+  q8_0 peak 2027 @c16 then degrades; axon f32 still rising at c128 = 12151
+  (6.4× llama.cpp f32 peak); axon fp16 5311 (2.6× llama q8_0 peak). Axon beats
+  llama.cpp f32 from c4 up. Full tables: `log/llamacpp-compare-20261129.md`
+  (node-side; summarized in [decode latency regimes](decode-latency-regimes.md)).
+- Regime lesson: the climb was host-dispatch → CUDA graphs → fusion →
+  precision, each fix revealing the next constraint; written up as the regime
+  ladder + CUDA-graph capture mechanics in [decode latency regimes](decode-latency-regimes.md).
+- Follow-ups: qwen f32 solo gap (327 vs 434 — profiler attribution on the
+  fused stack), fp16 promotion path for half-precision serving defaults,
+  loop/MoE family support in ours' serving program (the 64 lost matrix rows).
+- Confidence: high for the recorded measurements and merge state (both
+  validated); numbers apply to RTX PRO 6000 + these two models only.
+  Last confirmed: 2026-11-29.
+
 # Agent run log
 
 Links under `log/` refer to local, Git-ignored evidence. Topic pages keep the checked-in
