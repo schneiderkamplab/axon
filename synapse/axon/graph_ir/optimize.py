@@ -7,7 +7,7 @@ import sys
 import time
 from contextlib import contextmanager
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 
 from ...ops import get_op_semantics, get_op_type_rule
@@ -7150,7 +7150,7 @@ def _eliminate_gqa_repeat_for_sdpa(graph: GraphProgram) -> GraphProgram:
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
-_PAGED_ATTENTION_CACHE_UPDATE_OPS = ("Cache.update",)
+_PAGED_ATTENTION_CACHE_UPDATE_OPS = ("Cache.update", "Cache.update_keep", "Cache.update_kv")
 
 
 def _is_torch_paged_cache_update_call(node: GraphNode) -> bool:
@@ -7160,11 +7160,91 @@ def _is_torch_paged_cache_update_call(node: GraphNode) -> bool:
     not the stored concatenation the attention consumes.  The builtin is
     part of the supported builtins surface (like the SDPA callee names the
     backend SDPA rewrites match), and the full attention-site pattern it
-    must appear in makes the recognition unambiguous.
+    must appear in makes the recognition unambiguous.  The wrapper family
+    (``Cache.update_keep``/``Cache.update_kv``) counts too; a ``keep``
+    window that truncates the stored cache is validated separately
+    (see :func:`_require_paged_cache_keep_vacuous`).
     """
     return any(
         node.op.name == name or node.op.name.startswith(f"{name}__")
         for name in _PAGED_ATTENTION_CACHE_UPDATE_OPS
+    )
+
+
+def _paged_cache_update_base_name(op_name: str) -> str:
+    return op_name.split("__", 1)[0]
+
+
+def _paged_cache_update_formal_index(
+    callee: GraphModule | None,
+    formal_name: str,
+    modules_by_name: Mapping[str, GraphModule],
+) -> int | None:
+    """Position of a cache-update formal by name.
+
+    Specialization clones may prune formals but keep names; cond-branch
+    clones rename them while preserving the base arity, so for those fall
+    back to the base builtin's position when the arity still matches.
+    """
+    if callee is None:
+        return None
+    names = [formal.name for formal in callee.inputs]
+    if formal_name in names:
+        return names.index(formal_name)
+    base_name = _paged_cache_update_base_name(callee.name)
+    if base_name in _PAGED_ATTENTION_CACHE_UPDATE_OPS:
+        base = modules_by_name.get(base_name)
+        if base is not None and len(base.inputs) == len(callee.inputs):
+            base_names = [formal.name for formal in base.inputs]
+            if formal_name in base_names:
+                return base_names.index(formal_name)
+    return None
+
+
+def _require_paged_cache_keep_vacuous(
+    update_node: GraphNode,
+    callee: GraphModule,
+    *,
+    module: GraphModule,
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+    modules_by_name: Mapping[str, GraphModule],
+) -> None:
+    """A cache update may keep (truncate) the stored cache only provably never.
+
+    The paged pool retains every stored position; a genuine keep window is
+    how models spell sliding-window layers, and serving them with full
+    retention would silently change attention semantics. The vacuity rule
+    matches the masking-window rule: the keep must be unbound/null, the
+    same runtime value as the declared mask capacity, or a source constant
+    at least the capacity.
+    """
+    if _paged_cache_update_base_name(update_node.op.name) != "Cache.update_keep":
+        return
+    index = _paged_cache_update_formal_index(callee, "keep", modules_by_name)
+    if index is None:
+        raise ValueError(
+            f"__torch_paged_attention: cache update {update_node.op.name!r} in module "
+            f"{module.name!r} has no recognizable keep formal; the paged runtime cannot "
+            "validate whether the update truncates its cache"
+        )
+    if index >= len(update_node.inputs):
+        return
+    actual = update_node.inputs[index]
+    if isinstance(actual, GraphLiteral) and actual.value is None:
+        return
+    keep_root = _resolve_paged_value_root(actual, module.name, resolve_context)
+    if (
+        keep_root is not None
+        and capacity_root is not None
+        and _paged_root_at_least(keep_root, capacity_root)
+    ):
+        return
+    raise ValueError(
+        f"__torch_paged_attention: cache update {update_node.op.name!r} in module "
+        f"{module.name!r} binds a non-null keep window; the paged runtime retains the "
+        "full cache and cannot serve cache-truncating (sliding-window) layers — "
+        "compile this model with the inference profile"
     )
 
 
@@ -7191,13 +7271,21 @@ def _trace_fresh_kv_for_paged_attention(
     v_operand: GraphOperand,
     *,
     nodes_by_output: Mapping[str, GraphNode],
+    modules_by_name: Mapping[str, GraphModule],
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+    module: GraphModule,
 ) -> tuple[GraphNode, GraphOperand, GraphOperand] | None:
     """Trace attention K/V back to the fresh (pre-store) cache-update operands.
 
     The attention consumes the stored concatenation expanded to the query
     head count; the paged primitive wants the un-expanded fresh K/V the
     cache update stores.  Both operands must trace to the *same* update
-    call (through an optional GQA head-axis repeat).
+    call (through an optional GQA head-axis repeat).  The update may be the
+    plain ``Cache.update`` or a wrapper-family call
+    (``Cache.update_keep``/``Cache.update_kv``); a wrapper whose ``keep``
+    genuinely truncates the cache is rejected loudly by
+    :func:`_require_paged_cache_keep_vacuous`.
     """
 
     def producer(operand: GraphOperand) -> GraphNode | None:
@@ -7217,9 +7305,27 @@ def _trace_fresh_kv_for_paged_attention(
     v_node = through_repeat(producer(v_operand))
     if k_node is None or v_node is None or k_node is not v_node:
         return None
-    if not _is_torch_paged_cache_update_call(k_node) or len(k_node.inputs) < 3 or len(k_node.outputs) < 3:
+    if not _is_torch_paged_cache_update_call(k_node):
         return None
-    return k_node, k_node.inputs[1], k_node.inputs[2]
+    k_index = _paged_cache_update_formal_index(
+        modules_by_name.get(k_node.op.name), "k", modules_by_name
+    )
+    v_index = _paged_cache_update_formal_index(
+        modules_by_name.get(k_node.op.name), "v", modules_by_name
+    )
+    if k_index is None or v_index is None:
+        return None
+    if k_index >= len(k_node.inputs) or v_index >= len(k_node.inputs):
+        return None
+    _require_paged_cache_keep_vacuous(
+        k_node,
+        modules_by_name.get(k_node.op.name),
+        module=module,
+        resolve_context=resolve_context,
+        capacity_root=capacity_root,
+        modules_by_name=modules_by_name,
+    )
+    return k_node, k_node.inputs[k_index], k_node.inputs[v_index]
 
 
 def _maybe_rewrite_node_to_torch_paged_attention(
@@ -7229,6 +7335,8 @@ def _maybe_rewrite_node_to_torch_paged_attention(
     modules_by_name: Mapping[str, GraphModule],
     provenance,
     nodes_by_output: Mapping[str, GraphNode],
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
 ) -> GraphNode | None:
     """Rewrite one cache-threaded attention site to the paged primitive.
 
@@ -7273,7 +7381,15 @@ def _maybe_rewrite_node_to_torch_paged_attention(
                 f"__torch_paged_attention requires the default attention scale; "
                 f"module {module.name!r} site {node.id!r} uses a custom scale"
             )
-        traced = _trace_fresh_kv_for_paged_attention(k, v, nodes_by_output=nodes_by_output)
+        traced = _trace_fresh_kv_for_paged_attention(
+            k,
+            v,
+            nodes_by_output=nodes_by_output,
+            modules_by_name=modules_by_name,
+            resolve_context=resolve_context,
+            capacity_root=capacity_root,
+            module=module,
+        )
         if traced is None:
             raise ValueError(
                 f"__torch_paged_attention could not trace K/V of module {module.name!r} "
@@ -7303,29 +7419,363 @@ def _check_conflicting_torch_intrinsics(enabled_intrinsics: frozenset[str]) -> N
 # own prefill mask, so it must know which masking semantics the model
 # declared. The masking builtins are the standard-library interface for that
 # declaration: matching their module names is semantic-interface matching
-# (like op codes), not model-family inference. Suffixes cover the
-# specialization structure (top level + keep/masked bodies); hoisted
-# ``__cond_else_`` selects are internal control flow, not builtin calls.
+# (like op codes), not model-family inference. The plain (q/k) and for-input
+# variants are both part of that interface — layers may build per-layer masks
+# with the plain form while the model builds the prefill mask with the
+# for-input form. Suffixes cover the variant and specialization structure
+# (top level + keep/masked bodies + ``__``-suffixed specialization clones);
+# hoisted ``__cond_else_`` selects are internal control flow, not builtin
+# calls.
 _PAGED_PREFILL_MASKING_FAMILIES: tuple[tuple[str, str], ...] = (
-    ("Masking.causal_mask_for_input", "causal"),
-    ("Masking.bidirectional_mask_for_input", "prefixlm"),
+    ("Masking.causal_mask", "causal"),
+    ("Masking.bidirectional_mask", "prefixlm"),
 )
-_PAGED_PREFILL_MASKING_SUFFIXES: tuple[str, ...] = ("", "_keep", "_masked")
+_PAGED_PREFILL_MASKING_SUFFIXES: tuple[str, ...] = (
+    "",
+    "_keep",
+    "_masked",
+    "_for_input",
+    "_for_input_keep",
+    "_for_input_masked",
+)
 
 
 def _match_masking_builtin_family(op_name: str) -> str | None:
+    base = op_name.split("__", 1)[0]
     for prefix, mode in _PAGED_PREFILL_MASKING_FAMILIES:
-        if op_name.startswith(prefix) and op_name[len(prefix) :] in _PAGED_PREFILL_MASKING_SUFFIXES:
+        if base.startswith(prefix) and base[len(prefix) :] in _PAGED_PREFILL_MASKING_SUFFIXES:
             return mode
     return None
 
 
-def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | None:
-    """A bound non-null window actual means a genuinely banded mask.
+# --- compile-time value roots for paged vacuity proofs ----------------------
+#
+# The paged profile accepts a masking window or a cache-keep window only when
+# it is *provably* vacuous. Dim symbols are bound at runtime and ``Config.*``
+# nodes carry only their default, so two values may be compared only when
+# they are demonstrably the same runtime value: the same global symbol, the
+# same config key with the same default, or two plain source literals.
+# Anything else stays unknown and keeps the loud rejection — no silent
+# acceptance.
 
-    The paged kernel has no banded masking; a vacuous full-capacity window is
-    spelled by simply not passing one (specialization drops the formal), so
-    anything still bound here is a real band and must not reach the kernel.
+_PAGED_CONFIG_VALUE_OPS = frozenset(
+    {"Config.value", "Config.int", "Config.dim", "Config.float", "Config.str", "Config.bool"}
+)
+_PAGED_BINARY_OPS = frozenset({"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "and", "or"})
+_PAGED_RESOLVE_MAX_DEPTH = 24
+_PAGED_CONFIG_NO_DEFAULT = ("no-default",)
+
+
+@dataclass
+class _PagedResolveContext:
+    """Lazy call-graph and per-module output maps for paged constant proofs."""
+
+    modules_by_name: dict[str, GraphModule]
+
+    def __post_init__(self) -> None:
+        self._call_sites: dict[str, list[tuple[str, GraphNode | GraphExpr]]] = {}
+        self._nodes_by_output: dict[str, dict[str, GraphNode]] = {}
+        self._memo: dict[tuple[str, int], tuple | None] = {}
+
+    def call_sites_of(self, callee_name: str) -> list[tuple[str, GraphNode | GraphExpr]]:
+        """Every ``(module name, call)`` invoking ``callee_name``.
+
+        Covers node-level calls and module calls nested in select/inline
+        expressions, including module-output expressions; formal threading
+        is only sound when every call site is accounted for.
+        """
+        sites = self._call_sites.get(callee_name)
+        if sites is None:
+            sites = [
+                (module_name, call)
+                for module in self.modules_by_name.values()
+                for module_name, op_name, call in _paged_scan_call_sites(module)
+                if op_name == callee_name
+            ]
+            self._call_sites[callee_name] = sites
+        return sites
+
+    def nodes_by_output(self, module_name: str) -> dict[str, GraphNode]:
+        cache = self._nodes_by_output.get(module_name)
+        if cache is None:
+            module = self.modules_by_name.get(module_name)
+            cache = (
+                {output.name: node for node in module.nodes for output in node.outputs}
+                if module is not None
+                else {}
+            )
+            self._nodes_by_output[module_name] = cache
+        return cache
+
+
+def _paged_scan_call_sites(
+    module: GraphModule,
+) -> Iterator[tuple[str, str, GraphNode | GraphExpr]]:
+    """Yield ``(module name, callee name, call)`` for every call in a module."""
+    for node in module.nodes:
+        yield module.name, node.op.name, node
+        for operand in (*node.inputs, *node.attrs.values()):
+            yield from _paged_expr_call_sites(operand, module.name)
+    for operand in module.outputs:
+        yield from _paged_expr_call_sites(operand, module.name)
+
+
+def _paged_expr_call_sites(
+    operand: GraphOperand,
+    module_name: str,
+) -> Iterator[tuple[str, str, GraphExpr]]:
+    if isinstance(operand, GraphExpr):
+        yield module_name, operand.op.name, operand
+        for item in operand.inputs:
+            yield from _paged_expr_call_sites(item, module_name)
+        for item in operand.attrs.values():
+            yield from _paged_expr_call_sites(item, module_name)
+
+
+def _resolve_paged_value_root(
+    operand: GraphOperand | GraphNode,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int = 0,
+) -> tuple | None:
+    """Resolve an operand to its paged comparison root, or ``None``.
+
+    Roots: ``("literal", value)`` for plain source constants,
+    ``("config", key, default)`` for config-keyed lookups, and
+    ``("symbol", module name)`` for global symbols whose body cannot be
+    folded here. Two operands may be treated as the same runtime value only
+    when their roots compare equal (or both are literals — see
+    :func:`_paged_root_at_least`).
+    """
+    if depth > _PAGED_RESOLVE_MAX_DEPTH:
+        return None
+    if isinstance(operand, GraphLiteral):
+        value = operand.value
+        if isinstance(value, (bool, int)):
+            return ("literal", value)
+        return None
+    memo_key = (module_name, id(operand))
+    if memo_key in context._memo:
+        return context._memo[memo_key]
+    context._memo[memo_key] = None  # cycle guard until resolved below
+    result = _resolve_paged_value_root_uncached(operand, module_name, context, depth)
+    context._memo[memo_key] = result
+    return result
+
+
+def _resolve_paged_value_root_uncached(
+    operand: GraphOperand | GraphNode,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    if isinstance(operand, GraphNode):
+        if len(operand.outputs) != 1:
+            return None
+        return _resolve_paged_call_root(
+            operand.op.name, operand.inputs, operand.attrs, module_name, context, depth + 1
+        )
+    if isinstance(operand, GraphExpr):
+        return _resolve_paged_call_root(
+            operand.op.name, operand.inputs, operand.attrs, module_name, context, depth + 1
+        )
+    if isinstance(operand, GraphValueRef):
+        module = context.modules_by_name.get(module_name)
+        if module is not None:
+            for index, formal in enumerate(module.inputs):
+                if formal.name == operand.name:
+                    return _resolve_paged_formal_root(index, module_name, context, depth + 1)
+        producer = context.nodes_by_output(module_name).get(operand.name)
+        if producer is not None:
+            if len(producer.outputs) != 1:
+                return None
+            return _resolve_paged_value_root(producer, module_name, context, depth + 1)
+        symbol = context.modules_by_name.get(operand.name)
+        if symbol is not None and not symbol.inputs and len(symbol.outputs) == 1:
+            root = _resolve_paged_value_root(symbol.outputs[0], symbol.name, context, depth + 1)
+            return root if root is not None else ("symbol", operand.name)
+    return None
+
+
+def _resolve_paged_formal_root(
+    index: int,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    """Resolve a module formal by requiring every call site to bind the same root."""
+    sites = context.call_sites_of(module_name)
+    if not sites:
+        return None
+    resolved: tuple | None = None
+    for caller_name, site in sites:
+        if index >= len(site.inputs):
+            return None
+        root = _resolve_paged_value_root(site.inputs[index], caller_name, context, depth)
+        if root is None:
+            return None
+        if resolved is None:
+            resolved = root
+        elif resolved != root:
+            return None
+    return resolved
+
+
+def _resolve_paged_call_root(
+    op_name: str,
+    inputs: tuple[GraphOperand, ...],
+    attrs: Mapping[str, GraphOperand],
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    if op_name == "core.ascribe":
+        if len(inputs) != 1:
+            return None
+        return _resolve_paged_value_root(inputs[0], module_name, context, depth)
+    if op_name == "core.select":
+        if len(inputs) != 3:
+            return None
+        condition = _resolve_paged_value_root(inputs[0], module_name, context, depth)
+        if (
+            condition is None
+            or condition[0] != "literal"
+            or not isinstance(condition[1], (bool, int))
+        ):
+            return None
+        return _resolve_paged_value_root(
+            inputs[1] if condition[1] else inputs[2], module_name, context, depth
+        )
+    config_op_name = op_name
+    if config_op_name.startswith("_config_"):
+        # The graph layer inlines the ``Config.*`` wrappers onto their
+        # ``_config_*`` primitives (see builtins/Config.axon); the primitive
+        # has the same key/default operand shape.
+        config_op_name = "Config." + config_op_name[len("_config_") :]
+    if config_op_name in _PAGED_CONFIG_VALUE_OPS:
+        key = _paged_config_key(inputs)
+        if key is None:
+            return None
+        return ("config", key, _paged_config_default(inputs, attrs))
+    if op_name.startswith("core.binary."):
+        return _resolve_paged_binary_root(op_name, inputs, module_name, context, depth)
+    return None
+
+
+def _paged_config_key(inputs: tuple[GraphOperand, ...]) -> tuple[str, ...] | None:
+    if not inputs:
+        return None
+    key_operand = inputs[0]
+    if isinstance(key_operand, GraphPath):
+        return tuple(key_operand.parts)
+    if isinstance(key_operand, GraphLiteral) and isinstance(key_operand.value, str):
+        return (key_operand.value,)
+    return None
+
+
+def _paged_config_default(
+    inputs: tuple[GraphOperand, ...],
+    attrs: Mapping[str, GraphOperand],
+) -> tuple[str, ...]:
+    for operand in inputs[1:]:
+        if isinstance(operand, GraphLiteral):
+            return ("default", operand.value)
+    default_attr = attrs.get("default") if attrs else None
+    if isinstance(default_attr, GraphLiteral):
+        return ("default", default_attr.value)
+    return _PAGED_CONFIG_NO_DEFAULT
+
+
+def _resolve_paged_binary_root(
+    op_name: str,
+    inputs: tuple[GraphOperand, ...],
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    op = op_name[len("core.binary.") :]
+    if op not in _PAGED_BINARY_OPS or len(inputs) != 2:
+        return None
+    left = _resolve_paged_value_root(inputs[0], module_name, context, depth)
+    right = _resolve_paged_value_root(inputs[1], module_name, context, depth)
+    if left is None or right is None or left[0] != "literal" or right[0] != "literal":
+        return None
+    lhs, rhs = left[1], right[1]
+    if op in ("and", "or"):
+        if not isinstance(lhs, bool) or not isinstance(rhs, bool):
+            return None
+        return ("literal", (lhs and rhs) if op == "and" else (lhs or rhs))
+    try:
+        if op == "+":
+            value = lhs + rhs
+        elif op == "-":
+            value = lhs - rhs
+        elif op == "*":
+            value = lhs * rhs
+        elif op == "/":
+            if (
+                rhs == 0
+                or isinstance(lhs, bool)
+                or isinstance(rhs, bool)
+                or lhs % rhs != 0
+            ):
+                return None
+            value = lhs // rhs
+        elif op == "==":
+            value = lhs == rhs
+        elif op == "!=":
+            value = lhs != rhs
+        elif op == "<":
+            value = lhs < rhs
+        elif op == "<=":
+            value = lhs <= rhs
+        elif op == ">":
+            value = lhs > rhs
+        elif op == ">=":
+            value = lhs >= rhs
+        else:
+            return None
+    except TypeError:
+        return None
+    return ("literal", value)
+
+
+def _paged_root_at_least(root: tuple, capacity_root: tuple) -> bool:
+    """True when ``root`` must be at least ``capacity_root`` at runtime.
+
+    Identical roots are the same runtime value. Two plain literals compare
+    numerically — source constants cannot drift with the loaded config.
+    """
+    if root == capacity_root:
+        return True
+    if root[0] == "literal" and capacity_root[0] == "literal":
+        value, capacity = root[1], capacity_root[1]
+        if isinstance(value, bool) or isinstance(capacity, bool):
+            return False
+        return value >= capacity
+    return False
+
+
+def _is_paged_mask_capacity_call(op_name: str) -> bool:
+    return op_name.split("__", 1)[0] == "Masking.mask_for_input"
+
+
+def _masking_call_window_error(
+    node: GraphNode,
+    callee: GraphModule,
+    *,
+    module_name: str,
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+) -> str | None:
+    """A bound non-null window actual must be a provably vacuous full-capacity band.
+
+    The paged kernel has no banded masking. A window is vacuous when it can
+    never exclude a key the model may legally attend to: the window actual
+    and the declared mask capacity are the same runtime value (same symbol,
+    or same config key and default), or both are plain source constants and
+    the window is at least the capacity. Anything else is a genuine band and
+    must not reach the kernel.
     """
     for index, formal in enumerate(callee.inputs):
         if formal.name != "window":
@@ -7335,8 +7785,23 @@ def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | No
         actual = node.inputs[index]
         if isinstance(actual, GraphLiteral) and actual.value is None:
             return None
+        window_root = _resolve_paged_value_root(actual, module_name, resolve_context)
+        if (
+            window_root is not None
+            and capacity_root is not None
+            and _paged_root_at_least(window_root, capacity_root)
+        ):
+            return None
+        detail = ""
+        if (
+            window_root is not None
+            and capacity_root is not None
+            and window_root[0] == "literal"
+            and capacity_root[0] == "literal"
+        ):
+            detail = f" (window {window_root[1]} < mask capacity {capacity_root[1]})"
         return (
-            f"masking builtin {node.op.name!r} binds a non-null window; the paged "
+            f"masking builtin {node.op.name!r} binds a non-null window{detail}; the paged "
             "runtime does not support windowed (banded) masks — drop a vacuous "
             "full-capacity window from the model definition, or do not compile "
             "this model with the paged profile"
@@ -7345,54 +7810,97 @@ def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | No
 
 
 def _scan_paged_prefill_masking(
-    graph: GraphProgram, modules_by_name: dict[str, GraphModule]
-) -> tuple[str | None, str | None]:
+    graph: GraphProgram,
+    modules_by_name: dict[str, GraphModule],
+    resolve_context: _PagedResolveContext,
+    capacity_seed: tuple | None = None,
+) -> tuple[str | None, str | None, tuple | None]:
     """Derive the prefill masking mode from the model's masking-builtin calls.
 
     Scanned while the mask chains are still live (the rewrite phase runs
-    before dead-code elimination removes them). Returns ``(mode, error)``;
-    exactly one of the two is non-None. The caller raises only when paged
-    sites were actually rewritten, so a paged-less graph is never rejected
-    for its masking.
+    before dead-code elimination removes them), across node-level calls and
+    module calls nested in select/inline expressions. Returns
+    ``(mode, error, capacity root)``; exactly one of ``mode``/``error`` is
+    non-None. The caller raises only when paged sites were actually
+    rewritten, so a paged-less graph is never rejected for its masking. The
+    capacity root feeds the vacuous-window proofs; ``capacity_seed`` carries
+    the root read from the input graph for iterations where inlining has
+    already erased the ``Masking.mask_for_input`` call.
     """
     modes: dict[str, int] = {}
     error: str | None = None
+    window_sites: list[tuple[GraphNode, GraphModule, str]] = []
+    capacity_roots: set[tuple] = set()
     for module in graph.modules:
-        for node in module.nodes:
-            mode = _match_masking_builtin_family(node.op.name)
-            if mode is None:
-                continue
-            modes[mode] = modes.get(mode, 0) + 1
-            if error is not None:
-                continue
-            callee = modules_by_name.get(node.op.name)
-            if callee is None:
-                error = (
-                    f"masking builtin call {node.op.name!r} has no callee module; "
-                    "cannot validate the paged prefill masking mode"
+        for site_module_name, op_name, call in _paged_scan_call_sites(module):
+            mode = _match_masking_builtin_family(op_name)
+            if mode is not None:
+                modes[mode] = modes.get(mode, 0) + 1
+                if error is not None:
+                    continue
+                callee = modules_by_name.get(op_name)
+                if callee is None:
+                    error = (
+                        f"masking builtin call {op_name!r} has no callee module; "
+                        "cannot validate the paged prefill masking mode"
+                    )
+                else:
+                    window_sites.append((call, callee, site_module_name))
+            elif _is_paged_mask_capacity_call(op_name):
+                callee = modules_by_name.get(op_name)
+                if callee is None:
+                    continue
+                index = next(
+                    (i for i, formal in enumerate(callee.inputs) if formal.name == "capacity"),
+                    None,
                 )
-                continue
-            error = _masking_call_window_error(node, callee)
+                if index is None or index >= len(call.inputs):
+                    continue
+                root = _resolve_paged_value_root(
+                    call.inputs[index], site_module_name, resolve_context
+                )
+                if root is not None:
+                    capacity_roots.add(root)
+    capacity_current = next(iter(capacity_roots)) if len(capacity_roots) == 1 else None
+    capacity_root = capacity_current if capacity_current is not None else capacity_seed
+    for node, callee, site_module_name in window_sites:
+        if error is not None:
+            break
+        error = _masking_call_window_error(
+            node,
+            callee,
+            module_name=site_module_name,
+            resolve_context=resolve_context,
+            capacity_root=capacity_root,
+        )
     if len(modes) > 1:
         return None, (
             "model mixes causal and bidirectional masking builtins; the paged "
             "runtime requires a single prefill masking mode per model"
-        )
+        ), capacity_root
     if not modes:
         return None, (
-            "no masking builtin call found (expected Masking.causal_mask_for_input or "
-            "Masking.bidirectional_mask_for_input); the paged runtime derives the "
+            "no masking builtin call found (expected Masking.causal_mask* or "
+            "Masking.bidirectional_mask*); the paged runtime derives the "
             "prefill masking mode from the model's masking builtins and cannot serve "
             "a model that builds its mask another way"
-        )
-    return next(iter(modes)), error
+        ), capacity_root
+    return next(iter(modes)), error, capacity_root
 
 
-def _rewrite_torch_paged_attention_intrinsics(graph: GraphProgram) -> GraphProgram:
-    provenance = infer_graph_provenance(graph)
+def _rewrite_torch_paged_attention_intrinsics(
+    graph: GraphProgram,
+    *,
+    capacity_seed: tuple | None = None,
+) -> GraphProgram:
     modules_by_name = {module.name: module for module in graph.modules}
-    masking_mode, masking_error = _scan_paged_prefill_masking(graph, modules_by_name)
+    resolve_context = _PagedResolveContext(modules_by_name=modules_by_name)
+    masking_mode, masking_error, capacity_root = _scan_paged_prefill_masking(
+        graph, modules_by_name, resolve_context, capacity_seed=capacity_seed
+    )
+    provenance = infer_graph_provenance(graph)
     changed = False
+    first_error: str | None = None
     new_modules: list[GraphModule] = []
     for module in graph.modules:
         nodes_by_output = {
@@ -7400,23 +7908,38 @@ def _rewrite_torch_paged_attention_intrinsics(graph: GraphProgram) -> GraphProgr
         }
         new_nodes: list[GraphNode] = []
         for node in module.nodes:
-            rewritten = _maybe_rewrite_node_to_torch_paged_attention(
-                node,
-                module=module,
-                modules_by_name=modules_by_name,
-                provenance=provenance,
-                nodes_by_output=nodes_by_output,
-            )
+            try:
+                rewritten = _maybe_rewrite_node_to_torch_paged_attention(
+                    node,
+                    module=module,
+                    modules_by_name=modules_by_name,
+                    provenance=provenance,
+                    nodes_by_output=nodes_by_output,
+                    resolve_context=resolve_context,
+                    capacity_root=capacity_root,
+                )
+            except ValueError as exc:
+                # Collect instead of raising inline so the masking scan's
+                # model-level verdict still gets its turn below; the first
+                # site error is raised either way (loud, no fallback).
+                if first_error is None:
+                    first_error = str(exc)
+                rewritten = None
             if rewritten is None:
                 new_nodes.append(node)
             else:
                 changed = True
                 new_nodes.append(rewritten)
         new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    if masking_error is not None and (changed or first_error is not None):
+        # The masking verdict is model-level; when the model both binds a
+        # rejected window and has paged attention sites, the masking
+        # problem is the primary diagnosis.
+        raise ValueError(masking_error)
+    if first_error is not None:
+        raise ValueError(first_error)
     if not changed:
         return graph
-    if masking_error is not None:
-        raise ValueError(masking_error)
     if masking_mode is None:
         raise ValueError(
             "paged attention sites were rewritten but no prefill masking mode was derived"
@@ -16477,6 +17000,21 @@ def optimize_graph_program(
         current = _refresh_graph_program_types(current)
         current = _alpha_rename_shadowed_type_dims(current)
         _validate_optimizer_graph(current, phase="initial_prune" if config.prune_to_main else "initial")
+    paged_capacity_seed = None
+    if (
+        backend_intrinsic_target == "codegen2-torch"
+        and _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_paged_attention")
+    ):
+        # The declared mask capacity is a model-level fact that the
+        # optimizer's inlining erases (``Masking.mask_for_input``'s body is
+        # the identity, so its capacity actual disappears with the call).
+        # Seed the vacuous-window proofs with the capacity root read from
+        # the input graph — a pure function of the input, not loop state.
+        seed_modules_by_name = {module.name: module for module in current.modules}
+        seed_context = _PagedResolveContext(modules_by_name=seed_modules_by_name)
+        _seed_mode, _seed_error, paged_capacity_seed = _scan_paged_prefill_masking(
+            current, seed_modules_by_name, seed_context
+        )
     for iteration in range(config.max_iterations):
         iteration_start = time.perf_counter() if debug_timings else 0.0
         with _graph_opt_timing(debug_timings, iteration=iteration, phase="alpha_rename_start", graph=current):
@@ -16640,7 +17178,7 @@ def optimize_graph_program(
         if backend_intrinsic_target == "codegen2-torch":
             _check_conflicting_torch_intrinsics(enabled_backend_intrinsics)
             candidate = (
-                _rewrite_torch_paged_attention_intrinsics(current)
+                _rewrite_torch_paged_attention_intrinsics(current, capacity_seed=paged_capacity_seed)
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_paged_attention")
                 else current
             )
