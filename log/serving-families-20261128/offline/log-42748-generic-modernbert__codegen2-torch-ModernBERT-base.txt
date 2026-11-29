@@ -1,0 +1,107 @@
+log_path=log-42748-generic-modernbert__codegen2-torch-ModernBERT-base.txt
+[model-download] answerdotai/ModernBERT-base: fetching sibling manifest from answerdotai/ModernBERT-base
+[model-download] answerdotai/ModernBERT-base: downloading config.json
+[model-download] answerdotai/ModernBERT-base: downloading special_tokens_map.json
+[model-download] answerdotai/ModernBERT-base: downloading tokenizer.json
+[model-download] answerdotai/ModernBERT-base: downloading tokenizer_config.json
+[model-download] answerdotai/ModernBERT-base: downloading 1 weight file(s) in parallel (workers=1)
+[model-download] answerdotai/ModernBERT-base: downloading model.safetensors
+[model-download] answerdotai/ModernBERT-base: download complete
+
+================================================================================
+Axon file:      /work/dfm/jacobwashere/axon-gates/synapse/models/bert/generic-modernbert.axon
+Checkpoint:     answerdotai/ModernBERT-base
+Model dir:      /work/dfm/jacobwashere/models/answerdotai/ModernBERT-base
+================================================================================
+
+
+
+Loading weights:   0%|          | 0/137 [00:00<?, ?it/s][A
+
+Loading weights:   1%|          | 1/137 [00:00<00:45,  3.00it/s][A
+
+Loading weights:   1%|1         | 2/137 [00:00<00:33,  3.97it/s][A
+
+Loading weights:   4%|3         | 5/137 [00:00<00:15,  8.35it/s][A
+
+Loading weights:   7%|7         | 10/137 [00:01<00:08, 14.32it/s][A
+
+Loading weights:   9%|8         | 12/137 [00:01<00:08, 15.39it/s][A
+
+Loading weights:  12%|#2        | 17/137 [00:01<00:06, 19.04it/s][A
+
+Loading weights:  14%|#3        | 19/137 [00:01<00:07, 16.01it/s][A
+
+Loading weights:  21%|##1       | 29/137 [00:01<00:03, 27.04it/s][A
+
+Loading weights:  28%|##8       | 39/137 [00:01<00:02, 34.47it/s][A
+
+Loading weights:  36%|###5      | 49/137 [00:02<00:02, 34.18it/s][A
+
+Loading weights:  47%|####6     | 64/137 [00:02<00:01, 45.30it/s][A
+
+Loading weights:  58%|#####7    | 79/137 [00:02<00:00, 62.50it/s][A
+
+Loading weights:  64%|######3   | 87/137 [00:02<00:00, 55.31it/s][A
+
+Loading weights:  69%|######8   | 94/137 [00:02<00:00, 49.55it/s][A
+
+Loading weights:  73%|#######2  | 100/137 [00:03<00:00, 43.40it/s][A
+
+Loading weights:  77%|#######6  | 105/137 [00:03<00:00, 44.40it/s][A
+
+Loading weights:  85%|########5 | 117/137 [00:03<00:00, 59.75it/s][A
+
+Loading weights:  96%|#########6| 132/137 [00:03<00:00, 80.19it/s][A
+Loading weights: 100%|##########| 137/137 [00:03<00:00, 41.06it/s]
+HF ... 1.67s
+AxonDerived ... 0.45s
+Axon file:      /work/dfm/jacobwashere/axon-gates/synapse/models/bert/generic-modernbert.axon
+Safetensors:    /work/dfm/jacobwashere/models/answerdotai/ModernBERT-base/model.safetensors
+Weights input:  /work/dfm/jacobwashere/models/answerdotai/ModernBERT-base
+HF model dir:   /work/dfm/jacobwashere/models/answerdotai/ModernBERT-base
+Tokenizer:      /work/dfm/jacobwashere/models/answerdotai/ModernBERT-base
+Padding side:   left
+Requested device:cuda:0
+HF device:      cuda:0
+Axon device:    cuda:0
+Fallback:       none
+Prompts:        2
+Model task:     masked_lm
+Benchmark mode: forward
+Benchmark path: forward
+HF-align bf16 profile: False
+HF-align mask:         False
+HF-align posid:        False
+HF-align add fp32:     False
+HF-align linear fp32:  False
+HF-align norm fp32:    False
+Excluded dummy vocab:  0
+Compile HF:            False
+Compile Axon:          False
+Compile backend:       None
+Compile mode:          None
+Compile fullgraph:     False
+Compile dynamic:       False
+Forward warmup/repeat: 3/10
+
+HF forward:     0.0160s total
+Axon forward:   0.0159s total
+Speed ratio (Axon/HF): 0.992x
+HF forward samples | mean/min/last: 0.0160s/0.0158s/0.0159s samples=[0.016129, 0.015941, 0.015878, 0.015846, 0.015971, 0.015934, 0.015874, 0.016389, 0.016387, 0.01589]
+Axon forward samples | mean/min/last: 0.0159s/0.0156s/0.0157s samples=[0.015934, 0.016069, 0.016033, 0.015745, 0.016086, 0.015939, 0.01564, 0.016052, 0.015768, 0.015694]
+
+Logits diff (raw) | mean/max/last_max/top1_eq: 0.09519143402576447 1.28125 0.4375 True
+Logits rel diff (raw) | mean/max: 0.07025161385536194 2.0
+Logits diff (masked) | mean/max/last_max/top1_eq: 0.08272872865200043 1.125 0.4375 True
+Logits rel diff (masked) | mean/max: 0.057891953736543655 2.0
+Masked abs diff (max): 1.125
+Masked top1_eq: True
+result.backend=codegen2-torch
+result.axon=generic-modernbert.axon
+result.checkpoint=answerdotai/ModernBERT-base
+result.model_dir=/work/dfm/jacobwashere/models/answerdotai/ModernBERT-base
+result.fallback=none
+result.masked_top1_eq=True
+result.masked_max_abs_diff=1.125
+result.masked_max_rel_diff=2.0

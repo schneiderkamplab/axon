@@ -1,0 +1,88 @@
+Parent log: log/serving-families-20261128/offline/parent-37731.txt
+synapse axon-benchmark:   0%|          | 0/1 [00:00<?, ?row/s][model-download] sapientinc/HRM-Text-1B: fetching sibling manifest from sapientinc/HRM-Text-1B
+[model-download] sapientinc/HRM-Text-1B: downloading config.json
+[model-download] sapientinc/HRM-Text-1B: downloading tokenizer.json
+[model-download] sapientinc/HRM-Text-1B: downloading tokenizer_config.json
+[model-download] sapientinc/HRM-Text-1B: downloading 1 weight file(s) in parallel (workers=1)
+[model-download] sapientinc/HRM-Text-1B: downloading model.safetensors
+[model-download] sapientinc/HRM-Text-1B: download complete
+
+================================================================================
+Axon file:      /work/dfm/jacobwashere/axon-gates/synapse/models/hrm_text/HRM-Text-1B.axon
+Checkpoint:     sapientinc/HRM-Text-1B
+Model dir:      /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B
+================================================================================
+
+
+Loading weights:   0%|          | 0/131 [00:00<?, ?it/s][A
+Loading weights:  11%|#         | 14/131 [00:00<00:00, 118.86it/s][A
+Loading weights:  20%|#9        | 26/131 [00:00<00:01, 102.72it/s][A
+Loading weights:  35%|###5      | 46/131 [00:00<00:00, 116.07it/s][A
+Loading weights:  46%|####5     | 60/131 [00:00<00:00, 123.09it/s][ALoading weights: 100%|##########| 131/131 [00:00<00:00, 255.25it/s]
+HF ... 127.99s
+AxonDerived ... 116.22s
+synapse axon-benchmark: 100%|██████████| 1/1 [05:16<00:00, 316.75s/row]synapse axon-benchmark: 100%|██████████| 1/1 [05:16<00:00, 316.75s/row]
+Axon file:      /work/dfm/jacobwashere/axon-gates/synapse/models/hrm_text/HRM-Text-1B.axon
+Safetensors:    /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B/model.safetensors
+Weights input:  /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B
+HF model dir:   /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B
+Tokenizer:      /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B
+Padding side:   left
+Requested device:cuda:0
+HF device:      cuda:0
+Axon device:    cuda:0
+Fallback:       none
+Prompts:        2
+Model task:     causal_lm
+Benchmark mode: generate
+Benchmark path: generate
+HF-align bf16 profile: False
+HF-align mask:         False
+HF-align posid:        False
+HF-align add fp32:     False
+HF-align linear fp32:  False
+HF-align norm fp32:    False
+Excluded dummy vocab:  0
+Compile HF:            False
+Compile Axon:          False
+Compile backend:       None
+Compile mode:          None
+Compile fullgraph:     False
+Compile dynamic:       False
+Generate warmup/repeat:1/3
+
+HF:             31.4801s total, 7.97 tok/s, generated=251
+Axon-derived:   29.0558s total, 8.64 tok/s, generated=251
+HF generate samples | mean/min/last: 31.4801s/31.2239s/31.2239s samples=[31.74471, 31.471781, 31.223946]
+Axon generate samples | mean/min/last: 29.0558s/28.7777s/28.8203s samples=[28.777703, 29.569481, 28.820322]
+
+Prompt[0]: 'The future of AI is'
+HF completion:
+The future of AI is AI is AI is AI is AI is AI is AI is AI is AI is AI is AI is 
+Axon-derived completion:
+The future of AI is AI is AI is AI is AI is AI is AI is AI is AI is AI is AI is 
+
+Prompt[1]: 'Hello World'
+HF completion:
+Hello World War War War War War War War War War War War War War War War War War 
+Axon-derived completion:
+Hello World World World World World World World World World World World World Wo
+
+Logits diff (raw) | mean/max/last_max/top1_eq: 0.05513129383325577 0.8125 0.203125 False
+Logits rel diff (raw) | mean/max: 0.08366754651069641 2.0
+Logits diff (masked) | mean/max/last_max/top1_eq: 0.032761190086603165 0.203125 0.203125 False
+Logits rel diff (masked) | mean/max: 0.018532756716012955 2.0
+Masked abs diff (max): 0.203125
+Masked top1_eq: False
+result.backend=codegen2-torch
+result.axon=HRM-Text-1B.axon
+result.checkpoint=sapientinc/HRM-Text-1B
+result.model_dir=/work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B
+result.fallback=none
+result.masked_top1_eq=False
+result.masked_max_abs_diff=0.203125
+result.masked_max_rel_diff=2.0
+
+| backend | axon | checkpoint | model dir | fallback | masked top-1 eq | masked max abs diff | masked max rel diff |
+|---|---|---|---|---|---|---|---|
+| codegen2-torch | /work/dfm/jacobwashere/axon-gates/synapse/models/hrm_text/HRM-Text-1B.axon | sapientinc/HRM-Text-1B | /work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B | none | False | 0.203125 | 2 |

@@ -669,7 +669,10 @@ def _grouped_expert_linear_torch(
         start = 0
         for expert, end in enumerate(offsets.tolist()):
             if start != end:
-                torch.mm(x_run[start:end], grouped_weight[expert], out=y_g[start:end])
+                # Slice assignment, not out=: a traced out= records the
+                # destination buffer as a third mm input, which coremltools'
+                # frontend rejects (mm expects exactly 2 inputs).
+                y_g[start:end] = torch.mm(x_run[start:end], grouped_weight[expert])
             start = end
     y_g = y_g.to(dtype=x.dtype) if x.is_floating_point() and y_g.is_floating_point() and y_g.dtype != x.dtype else y_g
     if bias is not None:
@@ -2209,6 +2212,34 @@ class Codegen2GraphModel(nn.Module):
         hidden = self._move_to(hidden, down_weight.device)
         return F.linear(hidden, down_weight, None)
 
+    def _gelu_ffn(
+        self,
+        x: Any,
+        up_weight_path: Any,
+        down_weight_path: Any,
+        up_bias_flag: Any = True,
+        up_bias_path: Any = None,
+        down_bias_flag: Any = True,
+        down_bias_path: Any = None,
+        gelu_tanh: Any = False,
+    ) -> Any:
+        up_weight = self._required_param(str(up_weight_path), field="gelu_ffn.up.weight")
+        up_bias = None
+        if up_bias_flag and up_bias_path is not None:
+            up_bias = self._required_param(str(up_bias_path), field="gelu_ffn.up.bias")
+        x = self._move_to(x, up_weight.device)
+        hidden = F.linear(x, up_weight, up_bias)
+        if gelu_tanh:
+            hidden = F.gelu(hidden, approximate='tanh')
+        else:
+            hidden = F.gelu(hidden)
+        down_weight = self._required_param(str(down_weight_path), field="gelu_ffn.down.weight")
+        down_bias = None
+        if down_bias_flag and down_bias_path is not None:
+            down_bias = self._required_param(str(down_bias_path), field="gelu_ffn.down.bias")
+        hidden = self._move_to(hidden, down_weight.device)
+        return F.linear(hidden, down_weight, down_bias)
+
     def _expert_swiglu_ffn(
         self,
         x: Any,
@@ -2502,6 +2533,37 @@ class Codegen2GraphModel(nn.Module):
             out(self._swiglu_ffn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]))
             return True
 
+        if primitive == "_torch_swiglu_activation":
+            out(F.silu(args[0]) * args[1])
+            return True
+
+        if primitive == "_torch_split_swiglu":
+            x = args[0]
+            dim = int(args[1])
+            size0 = int(args[2])
+            size1 = int(args[3])
+            gate = x.narrow(dim, 0, size0)
+            up = x.narrow(dim, size0, size1)
+            out(F.silu(gate) * up)
+            return True
+
+        if primitive == "_torch_sigmoid_gated_mul":
+            out(torch.sigmoid(args[0]) * args[1])
+            return True
+
+        if primitive == "_torch_sigmoid_gated_merge":
+            gate = args[0]
+            a = args[1]
+            result = (torch.sigmoid(gate) * a).permute(0, 2, 1, 3).contiguous()
+            out(result.reshape(gate.shape[0], gate.shape[2], -1))
+            return True
+
+        if primitive == "_torch_gelu_ffn":
+            if len(args) < 8:
+                raise ValueError("__torch_gelu_ffn expects input, up/down weight paths, up/down bias flags/paths, and gelu_tanh flag")
+            out(self._gelu_ffn(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]))
+            return True
+
         if primitive == "_torch_expert_swiglu_ffn":
             if len(args) < 5:
                 raise ValueError("__torch_expert_swiglu_ffn expects input, expert indices, and gate/up/down weight paths")
@@ -2715,6 +2777,34 @@ class Codegen2GraphModel(nn.Module):
             out(self._fused_softmax_topk(args[0], args[1]))
             return True
 
+        if primitive == "_torch_rmsnorm_noscale":
+            x = args[0]
+            eps = float(args[1]) if len(args) > 1 and not self._is_null(args[1]) else 1e-6
+            dim = args[2] if len(args) > 2 and not self._is_null(args[2]) else None
+            cast_float = bool(args[3]) if len(args) > 3 and not self._is_null(args[3]) else False
+            if dim is not None and int(dim) != -1:
+                raise ValueError("_torch_rmsnorm_noscale only supports dim=None/-1")
+            if cast_float:
+                x_f = x.float()
+                y = x_f * torch.rsqrt(torch.mean(x_f * x_f, dim=-1, keepdim=True) + eps)
+                out(y.to(dtype=x.dtype))
+            else:
+                out(x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps))
+            return True
+
+        if primitive == "_torch_add_rmsnorm_noscale":
+            x = args[0]
+            r = args[1]
+            eps = float(args[2]) if len(args) > 2 and not self._is_null(args[2]) else 1e-6
+            cast_float = bool(args[3]) if len(args) > 3 and not self._is_null(args[3]) else True
+            s = x + r
+            x_calc = s.float() if cast_float else s
+            y = x_calc * torch.rsqrt(torch.mean(x_calc * x_calc, dim=-1, keepdim=True) + eps)
+            if cast_float:
+                y = y.to(dtype=x.dtype)
+            out(y)
+            return True
+
         if primitive == "conv1d":
             if len(args) != 8:
                 raise ValueError("conv1d expects x, weight, bias, stride, padding_left, padding_right, dilation, groups")
@@ -2840,7 +2930,10 @@ class Codegen2GraphModel(nn.Module):
             return True
         if primitive == "gather":
             dim = int(args[2]) if len(args) > 2 and not self._is_null(args[2]) else -1
-            out(torch.gather(args[0], dim=dim, index=args[1]))
+            if torch.is_tensor(args[0]) and args[0].dtype == torch.bool:
+                out(torch.gather(args[0].to(dtype=torch.uint8), dim=dim, index=args[1]).to(dtype=torch.bool))
+            else:
+                out(torch.gather(args[0], dim=dim, index=args[1]))
             return True
         if primitive == "scatter":
             dim = int(args[3]) if len(args) > 3 and not self._is_null(args[3]) else -1
@@ -4226,6 +4319,14 @@ class _DirectTorchEmitter:
         add(lines, 8, "index = self._move_to(index, x.device)")
         add(lines, 8, "return torch.scatter(x, dim=dim, index=index, value=src)")
         add(lines, 4, "")
+        add(lines, 4, "def _gather(self, x, index, dim):")
+        add(lines, 8, "index = self._move_to(index, x.device)")
+        add(lines, 8, "if x.dtype == torch.bool:")
+        # Core ML MIL has no gather over bool tensors; gather 0/1 as uint8
+        # and cast back — identical values, convertible output.
+        add(lines, 12, "return torch.gather(x.to(dtype=torch.uint8), dim=dim, index=index).to(dtype=torch.bool)")
+        add(lines, 8, "return torch.gather(x, dim=dim, index=index)")
+        add(lines, 4, "")
         add(lines, 4, "def _param(self, path):")
         add(lines, 8, "value, _ = self._linear_param(path, None, field='param')")
         add(lines, 8, "return value")
@@ -4391,6 +4492,20 @@ class _DirectTorchEmitter:
         add(lines, 8, "hidden = self._move_to(hidden, down_weight.device)")
         add(lines, 8, "return F.linear(hidden, down_weight, None)")
         add(lines, 4, "")
+        add(lines, 4, "def _gelu_ffn(self, x, up_weight_path, down_weight_path, up_bias_flag=True, up_bias_path=None, down_bias_flag=True, down_bias_path=None, gelu_tanh=False):")
+        add(lines, 8, "up_weight = self._param(up_weight_path)")
+        add(lines, 8, "up_bias = self._param(up_bias_path) if up_bias_flag and up_bias_path is not None else None")
+        add(lines, 8, "x = self._move_to(x, up_weight.device)")
+        add(lines, 8, "hidden = F.linear(x, up_weight, up_bias)")
+        add(lines, 8, "if gelu_tanh:")
+        add(lines, 12, "hidden = F.gelu(hidden, approximate='tanh')")
+        add(lines, 8, "else:")
+        add(lines, 12, "hidden = F.gelu(hidden)")
+        add(lines, 8, "down_weight = self._param(down_weight_path)")
+        add(lines, 8, "down_bias = self._param(down_bias_path) if down_bias_flag and down_bias_path is not None else None")
+        add(lines, 8, "hidden = self._move_to(hidden, down_weight.device)")
+        add(lines, 8, "return F.linear(hidden, down_weight, down_bias)")
+        add(lines, 4, "")
         add(lines, 4, "def _expert_linear_weight(self, x, expert_idx, weight_path, bias_value=None, transpose=False):")
         add(lines, 8, "weight = self._param(weight_path)")
         add(lines, 8, "x = self._move_to(x, weight.device)")
@@ -4421,7 +4536,9 @@ class _DirectTorchEmitter:
         add(lines, 12, "start = 0")
         add(lines, 12, "for expert, end in enumerate(offsets.tolist()):")
         add(lines, 16, "if start != end:")
-        add(lines, 20, "torch.mm(x_run[start:end], grouped_weight[expert], out=y_g[start:end])")
+        add(lines, 20, "# Slice assignment, not out=: traced out= becomes a third mm")
+        add(lines, 20, "# input, which coremltools' frontend rejects.")
+        add(lines, 20, "y_g[start:end] = torch.mm(x_run[start:end], grouped_weight[expert])")
         add(lines, 16, "start = end")
         add(lines, 8, "y_g = y_g.to(dtype=x.dtype) if x.is_floating_point() and y_g.is_floating_point() and y_g.dtype != x.dtype else y_g")
         add(lines, 8, "if bias_value is not None:")
@@ -4525,7 +4642,9 @@ class _DirectTorchEmitter:
         add(lines, 12, "start = 0")
         add(lines, 12, "for expert, end in enumerate(offsets.tolist()):")
         add(lines, 16, "if start != end:")
-        add(lines, 20, "torch.mm(x_run[start:end], grouped_weight[expert], out=y_g[start:end])")
+        add(lines, 20, "# Slice assignment, not out=: traced out= becomes a third mm")
+        add(lines, 20, "# input, which coremltools' frontend rejects.")
+        add(lines, 20, "y_g[start:end] = torch.mm(x_run[start:end], grouped_weight[expert])")
         add(lines, 16, "start = end")
         add(lines, 8, "y_g = y_g.to(dtype=x.dtype) if x.is_floating_point() and y_g.is_floating_point() and y_g.dtype != x.dtype else y_g")
         add(lines, 8, "if bias_value is not None:")
@@ -6525,6 +6644,28 @@ class _DirectTorchEmitter:
                 f"self._swiglu_ffn({args[0]}, {args[1]}, {args[2]}, {args[3]}, "
                 f"gate_bias_path={args[4]}, up_bias_path={args[5]}, down_bias_path={args[6]})"
             )
+        if primitive == "_torch_swiglu_activation":
+            return f"(F.silu({args[0]}) * {args[1]})"
+        if primitive == "_torch_split_swiglu":
+            x = args[0]
+            dim = args[1]
+            size0 = args[2]
+            size1 = args[3]
+            return f"(F.silu({x}.narrow(int({dim}), 0, int({size0}))) * {x}.narrow(int({dim}), int({size0}), int({size1})))"
+        if primitive == "_torch_sigmoid_gated_mul":
+            return f"(torch.sigmoid({args[0]}) * {args[1]})"
+        if primitive == "_torch_sigmoid_gated_merge":
+            g = args[0]
+            a = args[1]
+            return f"((torch.sigmoid({g}) * {a}).permute(0, 2, 1, 3).contiguous().reshape({g}.shape[0], {g}.shape[2], -1))"
+        if primitive == "_torch_gelu_ffn":
+            if len(args) < 8:
+                raise ValueError("__torch_gelu_ffn expects input, up/down weight paths, up/down bias flags/paths, and gelu_tanh flag")
+            return (
+                f"self._gelu_ffn({args[0]}, {args[1]}, {args[2]}, "
+                f"up_bias_flag={args[3]}, up_bias_path={args[4]}, "
+                f"down_bias_flag={args[5]}, down_bias_path={args[6]}, gelu_tanh={args[7]})"
+            )
         if primitive == "_torch_expert_swiglu_ffn":
             if len(args) < 5:
                 raise ValueError("__torch_expert_swiglu_ffn expects input, expert indices, and gate/up/down weight paths")
@@ -6714,6 +6855,32 @@ class _DirectTorchEmitter:
             if len(args) != 2:
                 raise ValueError("_fused_softmax_topk expects logits and k")
             return f"self._fused_softmax_topk({args[0]}, {args[1]})"
+        if primitive == "_torch_rmsnorm_noscale":
+            x = args[0]
+            eps = float_arg(1, "1e-6")
+            cast_float = bool_arg(3, "False")
+            x_float = f"{x}.float()"
+            y_float = f"({x_float} * torch.rsqrt(torch.mean({x_float} * {x_float}, dim=-1, keepdim=True) + {eps})).to(dtype={x}.dtype)"
+            y = f"({x} * torch.rsqrt(torch.mean({x} * {x}, dim=-1, keepdim=True) + {eps}))"
+            if cast_float == "True":
+                return y_float
+            if cast_float == "False":
+                return y
+            return f"({y_float} if {cast_float} else {y})"
+        if primitive == "_torch_add_rmsnorm_noscale":
+            x = args[0]
+            r = args[1]
+            eps = float_arg(2, "1e-6")
+            cast_float = bool_arg(3, "True")
+            s = f"({x} + {r})"
+            s_float = f"{s}.float()"
+            y_float = f"({s_float} * torch.rsqrt(torch.mean({s_float} * {s_float}, dim=-1, keepdim=True) + {eps})).to(dtype={x}.dtype)"
+            y = f"({s} * torch.rsqrt(torch.mean({s} * {s}, dim=-1, keepdim=True) + {eps}))"
+            if cast_float == "True":
+                return y_float
+            if cast_float == "False":
+                return y
+            return f"({y_float} if {cast_float} else {y})"
         if primitive == "conv1d":
             return f"self._conv1d({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]}, {args[5]}, {args[6]}, {args[7]})"
         if primitive == "tensor_like":
@@ -6723,7 +6890,11 @@ class _DirectTorchEmitter:
         if primitive == "where_indices":
             return f"torch.where({args[0]})"
         if primitive == "topk":
-            return f"torch.topk({args[0]}, {int_arg(1)}, dim={int_arg(2)}, largest={bool_arg(3)}, sorted={bool_arg(4)})"
+            # sorted=False is a torch-only perf hint; coremltools' torch
+            # frontend rejects it below iOS17. Sorted top-k has the same
+            # selected value/index pairs, which is sufficient for Axon's
+            # top-k users (same rationale as codegen2_tinygrad's _topk).
+            return f"torch.topk({args[0]}, {int_arg(1)}, dim={int_arg(2)}, largest={bool_arg(3)}, sorted=True)"
         if primitive == "concat":
             if "dim" in attrs:
                 if self.align_devices:
@@ -6766,7 +6937,7 @@ class _DirectTorchEmitter:
                 else f"torch.where({args[0]}, {args[1]}, {args[2]})"
             ),
             "require": lambda: f"self._require_value({args[0]})",
-            "gather": lambda: f"torch.gather({args[0]}, dim={int_arg(2, '-1')}, index=self._move_to({args[1]}, {args[0]}.device))",
+            "gather": lambda: f"self._gather({args[0]}, {args[1]}, {int_arg(2, '-1')})",
             "scatter": lambda: f"self._scatter({args[0]}, {args[1]}, {args[2]}, {int_arg(3, '-1')})",
             "assign_slice": lambda: f"self._assign_slice({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]})",
             "index_add": lambda: f"torch.index_add({args[0]}, dim={int_arg(3, '0')}, index=self._move_to({args[1]}, {args[0]}.device), source=self._move_to({args[2]}, {args[0]}.device))",

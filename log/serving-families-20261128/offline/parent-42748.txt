@@ -1,0 +1,4 @@
+2026-11-28 13:11:15 run_start total_pairs=1 total_rows=1 backends=['codegen2-torch'] devices=['cuda:0'] max_concurrent=1
+2026-11-28 13:11:15 child_start pair_index=0 backend=codegen2-torch pid=42748 device=cuda:0 axon=generic-modernbert.axon checkpoint=answerdotai/ModernBERT-base model_dir=/work/dfm/jacobwashere/models/answerdotai/ModernBERT-base log_path=log-42748-generic-modernbert__codegen2-torch-ModernBERT-base.txt
+2026-11-28 13:11:53 child_finish pair_index=0 backend=codegen2-torch pid=42748 status=ok masked_top1_eq=True masked_max_abs_diff=1.125 masked_max_rel_diff=2.0
+2026-11-28 13:11:53 run_finish total_rows=1

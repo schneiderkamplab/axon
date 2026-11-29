@@ -1,0 +1,4 @@
+2026-11-28 13:02:38 run_start total_pairs=1 total_rows=1 backends=['codegen2-torch'] devices=['cuda:0'] max_concurrent=1
+2026-11-28 13:02:38 child_start pair_index=0 backend=codegen2-torch pid=37731 device=cuda:0 axon=HRM-Text-1B.axon checkpoint=sapientinc/HRM-Text-1B model_dir=/work/dfm/jacobwashere/models/sapientinc/HRM-Text-1B log_path=log-37731-HRM-Text-1B__codegen2-torch-HRM-Text-1B.txt
+2026-11-28 13:07:55 child_finish pair_index=0 backend=codegen2-torch pid=37731 status=ok masked_top1_eq=False masked_max_abs_diff=0.203125 masked_max_rel_diff=2.0
+2026-11-28 13:07:55 run_finish total_rows=1

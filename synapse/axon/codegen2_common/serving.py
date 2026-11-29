@@ -29,7 +29,7 @@ from __future__ import annotations
 from dataclasses import replace as dc_replace
 from typing import Any
 
-from ..ast import TypeInt, TypePath, TypeTuple
+from ..ast import TypeDim, TypeInt, TypePath, TypeTuple
 from ..graph_ir import (
     GraphExpr,
     GraphLiteral,
@@ -460,25 +460,67 @@ def _rebuild_layer_repeat(
     )
 
 
-def _find_positions_select(main: GraphModule) -> GraphNode:
-    """The select whose branches compute the temporal position ids."""
-    matches = []
+def _select_calls_position_ids(select: Any) -> bool:
+    """Whether a 3-input core.select (node or inline expr) computes position ids."""
+    return len(select.inputs) == 3 and any(
+        _operand_calls_module(branch, _POSITION_IDS_BUILTIN_PREFIX)
+        for branch in select.inputs[1:3]
+    )
+
+
+def _find_positions_select(main: GraphModule) -> tuple[GraphNode | None, GraphNode | None, int, GraphExpr | None]:
+    """The select whose branches compute the temporal position ids.
+
+    Returns ``(select_node, None, -1, None)`` when the select is a main-module
+    node, or ``(None, owner_node, input_index, select_expr)`` when definition
+    specialization single-use-inlined it into another node's operand (the
+    positions value then exists only as that inline expr, e.g. as an argument
+    of the rope builtin call). Raises when neither shape is present.
+    """
     for node in main.nodes:
-        if node.op.name != "core.select" or len(node.inputs) != 3:
+        if node.op.name == "core.select" and _select_calls_position_ids(node):
+            return node, None, -1, None
+        for index, operand in enumerate(node.inputs):
+            if (
+                isinstance(operand, GraphExpr)
+                and operand.op.name == "core.select"
+                and _select_calls_position_ids(operand)
+            ):
+                return None, node, index, operand
+    raise ValueError(
+        "serving profile expects exactly one Positions.position_ids computation in the "
+        "main module; found 0"
+    )
+
+
+def _tensor_operand_refs(module: GraphModule, operand: GraphOperand) -> set[str]:
+    """Tensor value refs in an operand tree (dim symbols and globals excluded).
+
+    Only tensor-typed values defined in ``module`` can be the hidden operand a
+    head module receives; dim symbols (e.g. a Config-resolved VOCAB_SIZE in
+    both tied and untied branches) and values defined outside the module are
+    not tensor inputs.
+    """
+    refs: set[str] = set()
+    for name in _operand_value_ref_names(operand):
+        try:
+            type_expr = _value_ref_type_in_module(module, name)
+        except ValueError:
             continue
-        branches = node.inputs[1:3]
-        if any(_operand_calls_module(branch, _POSITION_IDS_BUILTIN_PREFIX) for branch in branches):
-            matches.append(node)
-    if len(matches) != 1:
-        raise ValueError(
-            "serving profile expects exactly one Positions.position_ids computation in the "
-            f"main module; found {len(matches)}"
-        )
-    return matches[0]
+        if isinstance(type_expr, TypeDim):
+            continue
+        refs.add(name)
+    return refs
 
 
 def _find_head_node(main: GraphModule) -> tuple[GraphNode, str, Any]:
-    """Extract (head select node, hidden value name, hidden type) from main."""
+    """Extract (head node, hidden value name, hidden type) from main.
+
+    The head is either the tied/untied select over the logits computation, or
+    — when definition specialization folded that select away (a checkpoint
+    with a known tie state, or an artifact with a single unconditional head) —
+    the logits-producing linear/embedding node itself.
+    """
     first_output = main.outputs[0]
     if not isinstance(first_output, GraphValueRef):
         raise ValueError("serving profile expects the main module's first output to be a value ref")
@@ -486,29 +528,43 @@ def _find_head_node(main: GraphModule) -> tuple[GraphNode, str, Any]:
         output.name: node for node in main.nodes for output in node.outputs
     }
     head = producers.get(first_output.name)
-    if head is None or head.op.name != "core.select" or len(head.inputs) != 3:
+    if head is None:
         raise ValueError(
             "serving profile expects the main module's logits to come from a tied/untied "
             "select; adjust the head split for this artifact shape"
         )
-    branch_refs: list[str] = []
-    for branch in head.inputs[1:3]:
-        refs = _operand_value_ref_names(branch)
-        if not refs:
+    if head.op.name == "core.select" and len(head.inputs) == 3:
+        per_branch = [_tensor_operand_refs(main, branch) for branch in head.inputs[1:3]]
+        if any(not refs for refs in per_branch):
             raise ValueError(
                 f"head select {head.id!r} has a branch without tensor operands; the head "
                 "split cannot infer the hidden value"
             )
-        branch_refs.extend(refs)
-    common = set(branch_refs)
-    if len(common) != 1:
-        raise ValueError(
-            f"head select {head.id!r} branches do not share exactly one hidden operand "
-            f"({sorted(common)})"
-        )
-    hidden_name = common.pop()
-    hidden_type = _value_ref_type_in_module(main, hidden_name)
-    return head, hidden_name, hidden_type
+        common = set.intersection(*per_branch)
+        if len(common) != 1:
+            raise ValueError(
+                f"head select {head.id!r} branches do not share exactly one hidden operand "
+                f"({sorted(common)})"
+            )
+        hidden_name = common.pop()
+        hidden_type = _value_ref_type_in_module(main, hidden_name)
+        return head, hidden_name, hidden_type
+    if head.op.name.startswith("NN.linear") or head.op.name.startswith("NN.embedding"):
+        refs: set[str] = set()
+        for operand in head.inputs:
+            refs |= _tensor_operand_refs(main, operand)
+        if len(refs) != 1:
+            raise ValueError(
+                f"head node {head.id!r} ({head.op.name}) does not consume exactly one "
+                f"tensor operand ({sorted(refs)}); the head split cannot infer the hidden value"
+            )
+        hidden_name = refs.pop()
+        hidden_type = _value_ref_type_in_module(main, hidden_name)
+        return head, hidden_name, hidden_type
+    raise ValueError(
+        "serving profile expects the main module's logits to come from a tied/untied "
+        "select; adjust the head split for this artifact shape"
+    )
 
 
 def _value_ref_type_in_module(module: GraphModule, name: str) -> Any:
@@ -578,23 +634,35 @@ def lower_graph_for_serving(
     )
 
     # 3. Main module: positions input, loop rebuild, head split.
-    positions_select = _find_positions_select(main)
-    pos_output = positions_select.outputs[0]
-    positions_ref = GraphValueRef(name="positions", type_expr=pos_output.type_expr)
-    ref_map = {pos_output.name: positions_ref}
+    positions_select, inline_owner, inline_index, inline_expr = _find_positions_select(main)
+    if positions_select is not None:
+        positions_type = positions_select.outputs[0].type_expr
+        ref_map = {positions_select.outputs[0].name: GraphValueRef(name="positions", type_expr=positions_type)}
+        select_id: str | None = positions_select.id
+    else:
+        # The select was single-use-inlined into another node's operand; its
+        # result has no name other nodes can reference, so the operand itself
+        # is replaced by the positions input ref below.
+        positions_type = inline_expr.type_expr
+        ref_map = {}
+        select_id = None
+    positions_ref = GraphValueRef(name="positions", type_expr=positions_type)
     head_node, hidden_name, hidden_type = _find_head_node(main)
 
     new_main_nodes: list[GraphNode] = []
     for node in main.nodes:
-        if node.id == positions_select.id or node.id == head_node.id:
+        if (select_id is not None and node.id == select_id) or node.id == head_node.id:
             continue
         if node.op.name == "core.repeat":
             new_main_nodes.append(new_repeat)
             continue
+        inputs = list(node.inputs)
+        if inline_owner is not None and node.id == inline_owner.id:
+            inputs[inline_index] = positions_ref
         new_main_nodes.append(
             dc_replace(
                 node,
-                inputs=tuple(_rewrite_refs(item, ref_map) for item in node.inputs),
+                inputs=tuple(_rewrite_refs(item, ref_map) for item in inputs),
                 attrs={
                     key: _rewrite_refs(value, ref_map) for key, value in node.attrs.items()
                 },
@@ -610,7 +678,7 @@ def lower_graph_for_serving(
         new_main,
         inputs=(
             *new_main.inputs[:1],
-            GraphValue(name="positions", type_expr=pos_output.type_expr),
+            GraphValue(name="positions", type_expr=positions_type),
             *new_main.inputs[1:],
         ),
     )

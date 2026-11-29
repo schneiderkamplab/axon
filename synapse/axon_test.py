@@ -34,6 +34,7 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForSeq2SeqLM,
+    AutoModelForTokenClassification,
 )
 from transformers.generation import GenerationConfig, GenerationMixin
 from transformers.utils import import_utils as transformers_import_utils
@@ -270,10 +271,12 @@ def _resolve_model_task(name: str) -> str:
         return normalized
     if normalized == "masked_lm":
         return normalized
+    if normalized == "token_classification":
+        return normalized
     if normalized == "seq2seq_lm":
         return normalized
     raise ValueError(
-        f"Unsupported model_task: {name!r} (expected 'auto', 'causal_lm', 'masked_lm', or 'seq2seq_lm')"
+        f"Unsupported model_task: {name!r} (expected 'auto', 'causal_lm', 'masked_lm', 'token_classification', or 'seq2seq_lm')"
     )
 
 
@@ -308,11 +311,11 @@ def _task_pragma_from_axon(*, axon_file: Path) -> str | None:
     if raw is None:
         return None
     normalized = str(raw).strip().lower()
-    if normalized in {"causal_lm", "masked_lm", "seq2seq_lm"}:
+    if normalized in {"causal_lm", "masked_lm", "token_classification", "seq2seq_lm"}:
         return normalized
     raise ValueError(
         f"Unsupported TASK pragma in {axon_file}: {raw!r}"
-        " (expected 'causal_lm', 'masked_lm', or 'seq2seq_lm')"
+        " (expected 'causal_lm', 'masked_lm', 'token_classification', or 'seq2seq_lm')"
     )
 
 
@@ -541,7 +544,7 @@ def _allocate_vllm_kv_cache(
     device: torch.device,
 ) -> list[torch.Tensor]:
     """Allocate and bind KV cache tensors to all Attention layers in the model."""
-    from vllm.model_executor.layers.attention import Attention
+    from vllm.attention.layer import Attention
 
     config = vllm_config.model_config.hf_config
     if hasattr(config, "text_config"):
@@ -588,8 +591,8 @@ def _build_vllm_attn_metadata(
     metadata type (FlashAttention, Triton, etc.) via the backend's builder.
     """
     import math
-    from vllm.model_executor.layers.attention import Attention
-    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.attention.layer import Attention
+    from vllm.v1.attention.backends.utils import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     cache_config = vllm_config.cache_config
@@ -629,6 +632,8 @@ def _build_vllm_attn_metadata(
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc.cpu(),
         seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.cpu(),
+        num_computed_tokens_cpu=torch.zeros(batch_size, dtype=torch.int32),
         num_reqs=batch_size,
         num_actual_tokens=num_actual_tokens,
         max_query_len=max_query_len,
@@ -736,7 +741,7 @@ def _vllm_manual_generate(
                         batch_size, cur_len, device=device, dtype=torch.long,
                     )
 
-                with _sfc(attn_md, _vllm_cfg, slot_mapping=slot_map, skip_compiled=True):
+                with _sfc(attn_md, _vllm_cfg):
                     logits = model(**fwd_kwargs)
 
                 if logits.dim() == 2:
@@ -964,6 +969,147 @@ def _load_checkpoint_tensor(
     raise KeyError(key)
 
 
+def _load_checkpoint_tensors_with_prefix(
+    safetensors_files: Sequence[Path],
+    prefix: str,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    for path in safetensors_files:
+        st = safetensors.safe_open(str(path), framework="pt")
+        for key in st.keys():
+            if not str(key).startswith(prefix):
+                continue
+            tensor = st.get_tensor(key)
+            if tensor.is_floating_point():
+                tensor = tensor.to(device=device, dtype=dtype)
+            else:
+                tensor = tensor.to(device=device)
+            out[str(key)[len(prefix) :]] = tensor
+    return out
+
+
+_PII_MASKING_MODEL_TYPE = "pii_masking"
+
+
+def _is_pii_masking_config(payload: Any) -> bool:
+    """perplexity-ai/pplx-pii-masking layout: HF model_type "pii_masking" with the
+    bidirectional Qwen3 backbone config nested under "backbone" and the token head
+    metadata (num_token_labels) at the top level. transformers has no AutoConfig or
+    AutoModel entry for it, so loading/config paths adapt it here."""
+    return (
+        isinstance(payload, Mapping)
+        and str(payload.get("model_type", "")).strip().lower() == _PII_MASKING_MODEL_TYPE
+        and isinstance(payload.get("backbone"), Mapping)
+    )
+
+
+def _build_pii_masking_hf_config(payload: Mapping[str, Any]) -> Any:
+    from transformers import Qwen3Config
+
+    backbone = dict(payload["backbone"])
+    # The backbone block is a PPLXQwen3Config (a Qwen3Config subclass whose code lives in
+    # the pplx-embed repo). Drop the remote-code routing keys and build a stock Qwen3Config.
+    for key in ("auto_map", "architectures", "model_type"):
+        backbone.pop(key, None)
+    config = Qwen3Config.from_dict(backbone)
+    config.use_bidirectional_attention = True
+    num_labels = payload.get("num_token_labels")
+    if isinstance(num_labels, int) and not isinstance(num_labels, bool):
+        config.num_token_labels = int(num_labels)
+    return config
+
+
+class _PiiMaskingTokenClassificationReference(torch.nn.Module):
+    """Reference for pii_masking checkpoints, mirroring the published example_usage.py:
+    PPLXQwen3Model (stock Qwen3 with every layer non-causal under a padding-only mask,
+    plain arange positions, no cache) followed by fp32 token logits
+    `h.float() @ W_cls.T + b_cls`. Built from stock transformers classes so no remote
+    code from the backbone repo is needed."""
+
+    def __init__(
+        self,
+        *,
+        backbone: Any,
+        cls_weight: torch.Tensor,
+        cls_bias: torch.Tensor,
+    ) -> None:
+        super().__init__()
+        self.backbone = backbone
+        for layer in self.backbone.layers:
+            layer.self_attn.is_causal = False
+        self.cls_weight = torch.nn.Parameter(cls_weight.detach().clone().float())
+        self.cls_bias = torch.nn.Parameter(cls_bias.detach().clone().float())
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, torch.Tensor]:
+        from transformers.masking_utils import create_bidirectional_mask
+
+        # The published model never passes position_ids (plain arange positions).
+        kwargs.pop("position_ids", None)
+        kwargs.setdefault("use_cache", False)
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        inputs_embeds = self.backbone.embed_tokens(input_ids)
+        # A pre-built 4D mask is passed through Qwen3Model's causal-mask creation as-is.
+        mask = create_bidirectional_mask(
+            config=self.backbone.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            allow_is_bidirectional_skip=False,
+        )
+        outputs = self.backbone(inputs_embeds=inputs_embeds, attention_mask=mask, **kwargs)
+        hidden = getattr(outputs, "last_hidden_state", None)
+        if not torch.is_tensor(hidden):
+            hidden = outputs[0]
+        logits = torch.nn.functional.linear(hidden.float(), self.cls_weight, self.cls_bias)
+        return {"logits": logits}
+
+
+def _load_pii_masking_masked_lm_reference(
+    *,
+    safetensors_files: Sequence[Path],
+    resolved_dtype: torch.dtype,
+    resolved_device: torch.device,
+    hf_config: Any,
+) -> Any:
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3Model
+
+    backbone = Qwen3Model(hf_config).to(dtype=resolved_dtype)
+    state = _load_checkpoint_tensors_with_prefix(
+        safetensors_files,
+        "backbone.",
+        device=torch.device("cpu"),
+        dtype=resolved_dtype,
+    )
+    missing, unexpected = backbone.load_state_dict(state, strict=False)
+    missing_params = [name for name in missing if not name.endswith("inv_freq")]
+    if missing_params or unexpected:
+        raise RuntimeError(
+            "pii_masking backbone state mismatch: "
+            f"missing={missing_params[:5]} unexpected={list(unexpected)[:5]}"
+        )
+    cls_weight = _load_checkpoint_tensor(
+        safetensors_files, "token_cls_head.weight", device=resolved_device, dtype=torch.float32
+    )
+    cls_bias = _load_checkpoint_tensor(
+        safetensors_files, "token_cls_head.bias", device=resolved_device, dtype=torch.float32
+    )
+    model = _PiiMaskingTokenClassificationReference(
+        backbone=backbone,
+        cls_weight=cls_weight,
+        cls_bias=cls_bias,
+    )
+    # The head stays fp32 by design (matches example_usage.py), so only move devices here.
+    return model.to(device=resolved_device).eval()
+
+
 def _is_deberta_v2_modern_mlm_checkpoint(
     *,
     model_dir: Path,
@@ -1043,6 +1189,14 @@ def _load_hf_masked_lm_reference(
             eps=float(getattr(hf_config, "layer_norm_eps", 1.0e-7)),
         )
         return model.to(device=resolved_device, dtype=resolved_dtype).eval()
+
+    if _is_pii_masking_config(model_config):
+        return _load_pii_masking_masked_lm_reference(
+            safetensors_files=safetensors_files,
+            resolved_dtype=resolved_dtype,
+            resolved_device=resolved_device,
+            hf_config=hf_config,
+        )
 
     model = AutoModelForMaskedLM.from_pretrained(
         str(model_dir),
@@ -2262,6 +2416,11 @@ def _patch_rope_payload_for_compat(
 
 def _load_auto_config_with_compat_fallback(model_dir: Path, *, trust_remote_code: bool) -> Any:
     _ensure_transformers_import_compat()
+    config_path = model_dir / "config.json"
+    if config_path.exists():
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+        if _is_pii_masking_config(payload):
+            return _build_pii_masking_hf_config(payload)
     compat_exc: Exception | None = None
     try:
         return AutoConfig.from_pretrained(
@@ -4094,7 +4253,7 @@ def _run_axon_test_single(
         reference_quant_config: Any | None = None
         from_pretrained_quant_config: Any | None = None
         reference_quant_method: str | None = None
-        if resolved_model_task in {"masked_lm", "seq2seq_lm"} or resolved_model_type in {
+        if resolved_model_task in {"masked_lm", "token_classification", "seq2seq_lm"} or resolved_model_type in {
             "phi3",
             "phi3small",
             "deepseek",
@@ -4451,6 +4610,19 @@ def _run_axon_test_single(
                     trust_remote_code=effective_trust_remote_code,
                     model_config=model_config,
                 )
+                hf_model = hf
+            elif resolved_model_task == "token_classification":
+                if reference_quant_config is not None:
+                    raise RuntimeError(
+                        "token_classification reference path does not support mxfp4 quantization"
+                    )
+                hf = AutoModelForTokenClassification.from_pretrained(
+                    str(resolved_hf_model_dir),
+                    local_files_only=True,
+                    config=hf_config,
+                    torch_dtype=resolved_dtype,
+                    trust_remote_code=effective_trust_remote_code,
+                ).to(target_device).eval()
                 hf_model = hf
             elif resolved_model_task == "seq2seq_lm":
                 _ensure_transformers_import_compat()
@@ -4995,7 +5167,7 @@ def _run_axon_test_single(
             )
             state_load_device = (
                 torch.device("cpu")
-                if axon_backend in {"pipeline2-torch", "codegen2-torch", "codegen2-triton"}
+                if axon_backend in {"pipeline2-torch", "codegen2-torch", "codegen2-triton", "codegen2-vllm"}
                 else target_device
             )
             if axon_backend == "codegen2-tinygrad":
@@ -5059,7 +5231,7 @@ def _run_axon_test_single(
                     for key, value in local_state_dict.items()
                 }
             if axon_backend == "codegen2-vllm":
-                from vllm.config import VllmConfig, ModelConfig, CacheConfig, CompilationConfig, CompilationMode, set_current_vllm_config
+                from vllm.config import VllmConfig, ModelConfig, CacheConfig, CompilationConfig, CompilationLevel, set_current_vllm_config
                 from vllm.distributed import parallel_state as _vllm_ps
                 try:
                     _vllm_model_config = ModelConfig(
@@ -5070,6 +5242,17 @@ def _run_axon_test_single(
                     import tempfile as _vllm_tmpf, json as _vllm_json, shutil as _vllm_shutil
                     _vllm_tmp_dir = _vllm_tmpf.mkdtemp()
                     _vllm_cfg = hf_config.to_dict() if hf_config is not None and hasattr(hf_config, 'to_dict') else (dict(hf_config) if hf_config is not None else {})
+                    _text_cfg = _vllm_cfg.pop("text_config", None)
+                    if isinstance(_text_cfg, dict):
+                        for _k, _v in _text_cfg.items():
+                            if _k not in _vllm_cfg:
+                                _vllm_cfg[_k] = _v
+                    _vllm_cfg.pop("vision_config", None)
+                    _vllm_cfg.pop("audio_config", None)
+                    _vllm_cfg.pop("rope_parameters", None)
+                    _rs = _vllm_cfg.get("rope_scaling")
+                    if isinstance(_rs, dict) and "rope_type" not in _rs:
+                        _vllm_cfg.pop("rope_scaling", None)
                     _vllm_cfg["architectures"] = ["LlamaForCausalLM"]
                     _vllm_cfg["model_type"] = "llama"
                     if "hidden_size" not in _vllm_cfg:
@@ -5083,6 +5266,14 @@ def _run_axon_test_single(
                         nah = _vllm_cfg.get("num_attention_heads", 0)
                         if hs and nah:
                             _vllm_cfg["head_dim"] = hs // nah
+                    if "num_key_value_heads" not in _vllm_cfg:
+                        _nkv = _vllm_cfg.get("num_kv_heads", _vllm_cfg.get("n_kv_heads", None))
+                        if _nkv is not None:
+                            _vllm_cfg["num_key_value_heads"] = _nkv
+                    if "intermediate_size" not in _vllm_cfg:
+                        _is = _vllm_cfg.get("intermediate_sizes", _vllm_cfg.get("mlp_dim", None))
+                        if _is is not None:
+                            _vllm_cfg["intermediate_size"] = _is
                     with open(os.path.join(_vllm_tmp_dir, "config.json"), "w") as _f:
                         _vllm_json.dump(_vllm_cfg, _f)
                     _vllm_model_config = ModelConfig(
@@ -5095,31 +5286,40 @@ def _run_axon_test_single(
                     _vllm_model_config.hf_config = _vllm_hf_config
                 _vllm_cache_config = CacheConfig(
                     block_size=16,
-                    gpu_memory_utilization=0.90,
+                    gpu_memory_utilization=0.05,
                     cache_dtype="auto",
                 )
-                from vllm.config.attention import AttentionConfig, AttentionBackendEnum
-                _vllm_attention_config = AttentionConfig()
                 _vllm_head_dim = getattr(hf_config, 'head_dim', None)
                 if _vllm_head_dim is None:
                     _text_cfg = getattr(hf_config, 'text_config', None)
                     if _text_cfg is not None:
-                        _vllm_head_dim = getattr(_text_cfg, 'head_dim', None)
+                        try:
+                            _vllm_head_dim = getattr(_text_cfg, 'head_dim', None)
+                        except Exception:
+                            _vllm_head_dim = None
                     if _vllm_head_dim is None:
-                        _hs = getattr(hf_config, 'hidden_size', 0)
-                        _nah = getattr(hf_config, 'num_attention_heads', 0)
+                        _hs = getattr(hf_config, 'hidden_size', None)
+                        _nah = getattr(hf_config, 'num_attention_heads', None)
+                        if _hs is None and _text_cfg is not None:
+                            _hs = getattr(_text_cfg, 'hidden_size', None)
+                            _nah = getattr(_text_cfg, 'num_attention_heads', None)
                         if _hs and _nah:
                             _vllm_head_dim = _hs // _nah
                 if _vllm_head_dim is not None and _vllm_head_dim >= 256:
                     pass  # B200: no backend supports head_dim>=256 (FA4 TMEM limit, TRITON shared mem)
                 _vllm_compile_config = CompilationConfig()
-                _vllm_compile_config.mode = CompilationMode.NONE
-                _vllm_config = VllmConfig(
+                _vllm_compile_config.level = CompilationLevel.NO_COMPILATION
+                _vllm_config_kwargs = dict(
                     model_config=_vllm_model_config,
                     cache_config=_vllm_cache_config,
-                    attention_config=_vllm_attention_config,
                     compilation_config=_vllm_compile_config,
                 )
+                try:
+                    from vllm.config.attention import AttentionConfig
+                    _vllm_config_kwargs["attention_config"] = AttentionConfig()
+                except Exception:
+                    pass
+                _vllm_config = VllmConfig(**_vllm_config_kwargs)
                 with set_current_vllm_config(_vllm_config):
                     if not _vllm_ps.model_parallel_is_initialized():
                         if not torch.distributed.is_initialized():
@@ -5154,17 +5354,48 @@ def _run_axon_test_single(
                             sys.stdout.close()
                             sys.stdout = _orig_stdout
                     _need_fa_dtype = (
-                        _vllm_attention_config.backend is not None
-                        and resolved_dtype != torch.float32
+                        resolved_dtype != torch.float32
                     )
                     if _need_fa_dtype:
-                        from vllm.utils.torch_utils import set_default_torch_dtype
-                        with set_default_torch_dtype(resolved_dtype):
-                            syn = model_cls(vllm_config=_vllm_config, prefix="model")
+                        from contextlib import contextmanager as _ctx
+                        @_ctx
+                        def _set_default_torch_dtype(_dt):
+                            _old = torch.get_default_dtype()
+                            torch.set_default_dtype(_dt)
+                            try:
+                                yield
+                            finally:
+                                torch.set_default_dtype(_old)
+                        with _set_default_torch_dtype(resolved_dtype):
+                            _vllm_hf_cfg = _vllm_config.model_config.hf_config
+                            _vllm_hf_text_cfg = getattr(_vllm_config.model_config, 'hf_text_config', None)
+                            for _cfg_to_fix in [_vllm_hf_cfg, getattr(_vllm_hf_cfg, 'text_config', None), _vllm_hf_text_cfg]:
+                                if _cfg_to_fix is not None and hasattr(_cfg_to_fix, 'allow_global_per_layer_attribute_access'):
+                                    _cfg_to_fix.allow_global_per_layer_attribute_access = True
+                            with torch.device('cpu'):
+                                syn = model_cls(vllm_config=_vllm_config, prefix="model")
                     else:
-                        syn = model_cls(vllm_config=_vllm_config, prefix="model")
+                        _vllm_hf_cfg = _vllm_config.model_config.hf_config
+                        _vllm_hf_text_cfg = getattr(_vllm_config.model_config, 'hf_text_config', None)
+                        for _cfg_to_fix in [_vllm_hf_cfg, getattr(_vllm_hf_cfg, 'text_config', None), _vllm_hf_text_cfg]:
+                            if _cfg_to_fix is not None and hasattr(_cfg_to_fix, 'allow_global_per_layer_attribute_access'):
+                                _cfg_to_fix.allow_global_per_layer_attribute_access = True
+                        with torch.device('cpu'):
+                            syn = model_cls(vllm_config=_vllm_config, prefix="model")
                 syn.load_weights(local_state_dict.items())
-                if _need_fa_dtype:
+                # Free loaded weights to save CPU memory before moving model to GPU
+                if local_state_dict is not None and local_state_dict is not state_ref_cpu:
+                    local_state_dict.clear()
+                if local_state_dict is not None:
+                    del local_state_dict
+                    local_state_dict = None
+                import gc as _gc; _gc.collect()
+                _first_param = next(syn.parameters(), None)
+                _already_on_target = (_first_param is not None
+                                      and _first_param.device == target_device)
+                if _already_on_target:
+                    syn = syn.eval()
+                elif _need_fa_dtype:
                     syn = syn.to(target_device, dtype=resolved_dtype).eval()
                 else:
                     syn = syn.to(target_device).eval()
@@ -5172,7 +5403,7 @@ def _run_axon_test_single(
                     import torch._dynamo as _dynamo
                     syn.forward = _dynamo.disable(syn.forward)
                 if _need_fa_dtype:
-                    from vllm.model_executor.layers.attention import Attention as _VllmAttention
+                    from vllm.attention.layer import Attention as _VllmAttention
                     _orig_attn_fwd = _VllmAttention.forward
                     _target_dt = resolved_dtype
                     def _cast_attn_fwd(self, query, key, value, *args, **kwargs):
@@ -5299,7 +5530,7 @@ def _run_axon_test_single(
                                 _slot_map = _vllm_cached_slot_map
                             else:
                                 _attn_md, _slot_map = None, None
-                            with _sfc(_attn_md, _vllm_cfg, slot_mapping=_slot_map, skip_compiled=not compile_axon):
+                            with _sfc(_attn_md, _vllm_cfg):
                                 return _extract_logits(model(**_syn_in))
                 if _is_deepseek_family_model_type(resolved_model_type):
                     syn_inputs = io["syn_inputs"]

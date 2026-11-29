@@ -7,7 +7,7 @@ import sys
 import time
 from contextlib import contextmanager
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 
 from ...ops import get_op_semantics, get_op_type_rule
@@ -71,6 +71,7 @@ from .effects import (
     infer_graph_module_usages,
 )
 from .provenance import (
+    GraphBandKeepFact,
     GraphProvenance,
     GraphRopeApplyFactorsFact,
     GraphSdpaGqaFact,
@@ -109,11 +110,13 @@ class GraphOptimizeConfig:
 _SPECIALIZE_MODES = {"off", "single-callsite", "monomorphize"}
 _TORCH_BACKEND_INTRINSICS = frozenset(
     {
+        "__torch_add_rmsnorm_noscale",
         "__torch_expert_packed_swiglu_ffn",
         "__torch_expert_swiglu_ffn",
         "__torch_paged_attention",
         "__torch_rope_apply_factors",
         "__torch_rope_pair_apply_factors",
+        "__torch_rmsnorm_noscale",
         "__torch_rmsnorm_scaled",
         "__torch_sdpa",
         "__torch_selected_expert_clamped_packed_swiglu_ffn",
@@ -121,7 +124,11 @@ _TORCH_BACKEND_INTRINSICS = frozenset(
         "__torch_selected_expert_packed_swiglu_ffn",
         "__torch_selected_expert_relu2_ffn",
         "__torch_selected_expert_swiglu_ffn",
+        "__torch_sigmoid_gated_merge",
+        "__torch_sigmoid_gated_mul",
+        "__torch_split_swiglu",
         "__torch_swiglu_ffn",
+        "__torch_gelu_ffn",
         "__torch_topk_normalize",
         "__torch_weighted_topk_sum",
     }
@@ -136,6 +143,7 @@ _MLX_BACKEND_INTRINSICS = frozenset(
         "__mlx_expert_packed_swiglu_ffn",
         "__mlx_expert_swiglu_ffn",
         "__mlx_sdpa",
+        "__mlx_sdpa_band",
         "__mlx_rmsnorm_scaled",
         "__mlx_rope",
         "__mlx_swiglu_activation",
@@ -161,13 +169,19 @@ _JAX_BACKEND_INTRINSICS = frozenset(
 )
 _TRITON_BACKEND_INTRINSICS = frozenset(
     {
+        "__triton_add_rmsnorm_noscale",
         "__triton_rmsnorm_noscale",
         "__triton_rmsnorm_scaled",
         "__triton_rmsnorm_unit_offset_scaled",
+        "__triton_layernorm",
         "__triton_geglu_tanh_activation",
         "__triton_sdpa",
         "__triton_selected_expert_packed_swiglu_ffn",
+        "__triton_sigmoid_gated_merge",
+        "__triton_sigmoid_gated_mul",
+        "__triton_split_swiglu",
         "__triton_swiglu_activation",
+        "__torch_gelu_ffn",
         "__torch_rope_apply_factors",
         "__torch_rope_pair_apply_factors",
     }
@@ -246,6 +260,7 @@ _OPT_IN_ONLY_BACKEND_INTRINSICS = frozenset(
     {
         "__jax_paged_attention",
         "__torch_paged_attention",
+        "__mlx_rope",
     }
 )
 
@@ -264,8 +279,13 @@ def _default_backend_intrinsics(target: str) -> frozenset[str]:
 
     Opt-in-only intrinsics are excluded: they change the artifact contract
     (``__torch_paged_attention`` replaces attention with the paged runtime
-    and requires the serving profile), so they are granted only when named
-    explicitly, never bundled into an "all fast-paths" selection.
+    and requires the serving profile; ``__mlx_rope`` emits per-instance
+    frequency-table caches and decode-offset machinery that are only correct
+    under serving execution), so they are granted only when named explicitly,
+    never bundled into an "all fast-paths" selection. The remaining MLX
+    intrinsics are pure function rewrites whose emitted implementations are
+    stateless, so they work identically for training and inference and stay
+    in the default grant.
     """
     intrinsics = _BACKEND_INTRINSICS_BY_TARGET[target]
     return frozenset(intrinsics - _OPT_IN_ONLY_BACKEND_INTRINSICS)
@@ -482,7 +502,7 @@ def _maybe_rewrite_node_to_backend_sdpa(
                 local_provenance=local_provenance,
             )
             keep_prov = _graph_value_ref_provenance(keep, local_provenance=local_provenance)
-            if fact.additive_mask != fact.keep and not _has_additive_mask_from_keep_fact(additive_prov, keep_prov):
+            if fact.additive_mask != fact.keep and not fact.precomputed_additive_mask and not _has_additive_mask_from_keep_fact(additive_prov, keep_prov):
                 continue
         if fact.default_scale or fact.scale is None:
             scale_operand: GraphOperand = GraphLiteral(value=None, type_expr=TypeNull())
@@ -986,6 +1006,31 @@ def _collect_parameter_path_keys_from_provenance(
             memo[memo_key] = local
             out.update(local)
             return
+        if provenance.op == "__torch_gelu_ffn" and len(provenance.args) >= 8:
+            for index in (1, 2):
+                key = _path_key_from_provenance(
+                    provenance.args[index],
+                    provenance_to_operand=provenance_to_operand,
+                )
+                if key is not None:
+                    local[key] += 1
+            if isinstance(provenance.args[3], GraphLiteral) and provenance.args[3].value:
+                key = _path_key_from_provenance(
+                    provenance.args[4],
+                    provenance_to_operand=provenance_to_operand,
+                )
+                if key is not None:
+                    local[key] += 1
+            if isinstance(provenance.args[5], GraphLiteral) and provenance.args[5].value:
+                key = _path_key_from_provenance(
+                    provenance.args[6],
+                    provenance_to_operand=provenance_to_operand,
+                )
+                if key is not None:
+                    local[key] += 1
+            memo[memo_key] = local
+            out.update(local)
+            return
         if provenance.op == "_params_param" and provenance.args:
             key = _path_key_from_provenance(
                 provenance.args[0],
@@ -1110,6 +1155,17 @@ def _semantic_parameter_path_counts(
             for operand in (node.inputs[1], node.inputs[2], node.inputs[3]):
                 if isinstance(operand, GraphPath):
                     counts[_graph_path_key(operand)] += 1
+            continue
+        if node.op.name == "__torch_gelu_ffn" and len(node.inputs) >= 8:
+            for operand in (node.inputs[1], node.inputs[2]):
+                if isinstance(operand, GraphPath):
+                    counts[_graph_path_key(operand)] += 1
+            if isinstance(node.inputs[3], GraphLiteral) and bool(node.inputs[3].value):
+                if isinstance(node.inputs[4], GraphPath):
+                    counts[_graph_path_key(node.inputs[4])] += 1
+            if isinstance(node.inputs[5], GraphLiteral) and bool(node.inputs[5].value):
+                if isinstance(node.inputs[6], GraphPath):
+                    counts[_graph_path_key(node.inputs[6])] += 1
             continue
         input_provenances = frozenset(
             item
@@ -1436,7 +1492,7 @@ def _linear_pack_candidate(
         weight_paths.append(weight_path)
         if bias_enabled and isinstance(bias_path, GraphPath):
             bias_paths.append(bias_path)
-        if len(nodes) == 3:
+        if len(nodes) >= 4:
             break
     if len(nodes) < 2:
         return None
@@ -1765,6 +1821,143 @@ def _module_value_ref_counts(module: GraphModule) -> Counter[str]:
     return counts
 
 
+_GELU_EXACT_OPS = {"Activations.gelu", "_activations_gelu"}
+_GELU_TANH_OPS = {
+    "Activations.gelu_new",
+    "Activations.gelu_pytorch_tanh",
+    "_activations_gelu_new",
+    "_activations_gelu_pytorch_tanh",
+}
+
+
+def _gelu_ffn_extract_linear(
+    node: GraphNode,
+) -> tuple[GraphOperand, GraphOperand, GraphOperand, bool] | None:
+    if node.op.name in ("NN.linear", "_linear") and len(node.inputs) >= 8:
+        base, x, _dim, bias, transpose, expert, weight_leaf, bias_leaf = node.inputs[:8]
+        if not (
+            isinstance(transpose, GraphLiteral)
+            and transpose.value is False
+            and isinstance(expert, GraphLiteral)
+            and expert.value is None
+        ):
+            return None
+        weight_path = _compose_graph_path_operand(base, weight_leaf)
+        bias_flag = isinstance(bias, GraphLiteral) and bool(bias.value)
+        bias_path = _compose_graph_path_operand(base, bias_leaf) if bias_flag else GraphLiteral(value=None, type_expr=TypeNull())
+        if not isinstance(weight_path, GraphPath):
+            return None
+        if bias_flag and not isinstance(bias_path, GraphPath):
+            return None
+        return x, weight_path, bias_path, bias_flag
+    if node.op.name == "NN.linear" and len(node.inputs) >= 5:
+        x = node.inputs[1]
+        weight_path = node.inputs[3]
+        bias_path = node.inputs[4]
+        if not isinstance(weight_path, GraphPath) or not isinstance(bias_path, GraphPath):
+            return None
+        return x, weight_path, bias_path, True
+    return None
+
+
+def _torch_gelu_ffn_candidate(
+    up_node: GraphNode,
+    gelu_node: GraphNode,
+    down_node: GraphNode,
+    *,
+    value_ref_counts: Mapping[str, int],
+    parameter_path_counts: Mapping[str, int],
+) -> tuple[GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand] | None:
+    up_info = _gelu_ffn_extract_linear(up_node)
+    if up_info is None:
+        return None
+    up_x, up_weight_path, up_bias_path, up_bias_flag = up_info
+    if gelu_node.op.name not in _GELU_EXACT_OPS and gelu_node.op.name not in _GELU_TANH_OPS:
+        return None
+    if len(gelu_node.inputs) != 1:
+        return None
+    down_info = _gelu_ffn_extract_linear(down_node)
+    if down_info is None:
+        return None
+    _down_x, down_weight_path, down_bias_path, down_bias_flag = down_info
+    if len(up_node.outputs) != 1 or len(gelu_node.outputs) != 1 or len(down_node.outputs) != 1:
+        return None
+    up_out_name = up_node.outputs[0].name
+    gelu_out_name = gelu_node.outputs[0].name
+    if value_ref_counts.get(up_out_name, 0) != 1:
+        return None
+    if value_ref_counts.get(gelu_out_name, 0) != 1:
+        return None
+    up_out_ref = GraphValueRef(up_out_name, up_node.outputs[0].type_expr, up_node.outputs[0].dims)
+    gelu_out_ref = GraphValueRef(gelu_out_name, gelu_node.outputs[0].type_expr, gelu_node.outputs[0].dims)
+    if gelu_node.inputs[0] != up_out_ref:
+        return None
+    if down_node.inputs[1] != gelu_out_ref:
+        return None
+    if parameter_path_counts.get(_graph_path_key(up_weight_path), 0) != 1:
+        return None
+    if parameter_path_counts.get(_graph_path_key(down_weight_path), 0) != 1:
+        return None
+    if up_bias_flag and parameter_path_counts.get(_graph_path_key(up_bias_path), 0) != 1:
+        return None
+    if down_bias_flag and parameter_path_counts.get(_graph_path_key(down_bias_path), 0) != 1:
+        return None
+    gelu_tanh = gelu_node.op.name in _GELU_TANH_OPS
+    return (
+        up_x,
+        up_weight_path,
+        down_weight_path,
+        GraphLiteral(value=up_bias_flag, type_expr=TypeBool()),
+        up_bias_path if up_bias_flag else GraphLiteral(value=None, type_expr=TypeNull()),
+        GraphLiteral(value=down_bias_flag, type_expr=TypeBool()),
+        down_bias_path if down_bias_flag else GraphLiteral(value=None, type_expr=TypeNull()),
+        GraphLiteral(value=gelu_tanh, type_expr=TypeBool()),
+    )
+
+
+def _rewrite_torch_gelu_ffn_intrinsics(
+    graph: GraphProgram,
+    *,
+    op_name: str = "__torch_gelu_ffn",
+) -> GraphProgram:
+    parameter_path_counts = _direct_parameter_path_counts(graph)
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        value_ref_counts = _module_value_ref_counts(module)
+        new_nodes: list[GraphNode] = []
+        index = 0
+        while index < len(module.nodes):
+            if index + 2 >= len(module.nodes):
+                new_nodes.append(module.nodes[index])
+                index += 1
+                continue
+            inputs = _torch_gelu_ffn_candidate(
+                module.nodes[index],
+                module.nodes[index + 1],
+                module.nodes[index + 2],
+                value_ref_counts=value_ref_counts,
+                parameter_path_counts=parameter_path_counts,
+            )
+            if inputs is None:
+                new_nodes.append(module.nodes[index])
+                index += 1
+                continue
+            down_node = module.nodes[index + 2]
+            changed = True
+            new_nodes.append(
+                replace(
+                    down_node,
+                    op=GraphOp(op_name),
+                    inputs=inputs,
+                    attrs={},
+                )
+            )
+            index += 3
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
 def _torch_swiglu_ffn_candidate(
     gate_up_node: GraphNode,
     silu_node: GraphNode,
@@ -1914,6 +2107,40 @@ def _triton_swiglu_activation_candidate(
     return None
 
 
+def _triton_sigmoid_gated_mul_candidate(
+    mul_node: GraphNode,
+    *,
+    output_provenance: GraphProvenance | None,
+    provenance_to_operand: Mapping[GraphProvenance, GraphOperand],
+) -> tuple[GraphOperand, GraphOperand] | None:
+    if mul_node.op.name not in {"_mul", "core.binary.*"}:
+        return None
+    if len(mul_node.outputs) != 1:
+        return None
+    if output_provenance is None or output_provenance.kind != "op":
+        return None
+    if output_provenance.op not in {"_mul", "core.binary.*"} or len(output_provenance.args) != 2:
+        return None
+    left, right = output_provenance.args
+    if left.kind == "op" and left.op == "_activations_sigmoid" and len(left.args) == 1:
+        gate = _provenance_to_graph_operand(left.args[0], provenance_to_operand=provenance_to_operand)
+        up = _provenance_to_graph_operand(right, provenance_to_operand=provenance_to_operand)
+        if gate is not None and up is not None:
+            lt = graph_operand_type(gate)
+            rt = graph_operand_type(up)
+            if isinstance(lt, TypeTensor) and isinstance(rt, TypeTensor):
+                return (gate, up)
+    if right.kind == "op" and right.op == "_activations_sigmoid" and len(right.args) == 1:
+        gate = _provenance_to_graph_operand(right.args[0], provenance_to_operand=provenance_to_operand)
+        up = _provenance_to_graph_operand(left, provenance_to_operand=provenance_to_operand)
+        if gate is not None and up is not None:
+            lt = graph_operand_type(gate)
+            rt = graph_operand_type(up)
+            if isinstance(lt, TypeTensor) and isinstance(rt, TypeTensor):
+                return (gate, up)
+    return None
+
+
 def _triton_geglu_tanh_activation_candidate(
     mul_node: GraphNode,
     *,
@@ -1979,11 +2206,51 @@ def _triton_rmsnorm_noscale_candidate(
     return x, eps, dim, cast_float
 
 
-def _triton_rmsnorm_scaled_candidate(
+def _triton_layernorm_candidate(
     node: GraphNode,
     *,
     output_provenance: GraphProvenance | None,
     provenance_to_operand: Mapping[GraphProvenance, GraphOperand],
+) -> tuple[GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand] | None:
+    if len(node.outputs) != 1:
+        return None
+    if output_provenance is None or output_provenance.kind != "op":
+        return None
+    if output_provenance.op != "_layernorm" or len(output_provenance.args) < 7:
+        return None
+    base = _provenance_to_graph_operand(output_provenance.args[0], provenance_to_operand=provenance_to_operand)
+    x = _provenance_to_graph_operand(output_provenance.args[1], provenance_to_operand=provenance_to_operand)
+    eps_prov = output_provenance.args[2]
+    eps = _provenance_to_graph_operand(eps_prov, provenance_to_operand=provenance_to_operand)
+    if eps is None and eps_prov.kind == "global" and eps_prov.name:
+        eps = GraphValueRef(eps_prov.name, TypeFloat(), None)
+    dim = _provenance_to_graph_operand(output_provenance.args[3], provenance_to_operand=provenance_to_operand)
+    weight_leaf = _provenance_to_graph_operand(output_provenance.args[4], provenance_to_operand=provenance_to_operand)
+    bias_flag = _provenance_to_graph_operand(output_provenance.args[5], provenance_to_operand=provenance_to_operand)
+    bias_leaf = _provenance_to_graph_operand(output_provenance.args[6], provenance_to_operand=provenance_to_operand)
+    if any(o is None for o in (base, x, eps, dim, weight_leaf, bias_flag, bias_leaf)):
+        return None
+    if not (
+        isinstance(dim, GraphLiteral)
+        and (dim.value is None or dim.value == -1)
+    ):
+        return None
+    weight_path = _compose_graph_path_operand(base, weight_leaf)
+    bias_path = _compose_graph_path_operand(base, bias_leaf)
+    if not isinstance(weight_path, GraphPath):
+        return None
+    bias_enabled = isinstance(bias_flag, GraphLiteral) and bool(bias_flag.value)
+    if bias_enabled and not isinstance(bias_path, GraphPath):
+        return None
+    return x, eps, dim, weight_path, bias_flag, bias_path if bias_enabled else GraphLiteral(value=None, type_expr=TypeNull())
+
+
+def _rmsnorm_scaled_candidate(
+    node: GraphNode,
+    *,
+    output_provenance: GraphProvenance | None,
+    provenance_to_operand: Mapping[GraphProvenance, GraphOperand],
+    norm_ops: frozenset[str],
 ) -> tuple[GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand] | None:
     if len(node.outputs) != 1:
         return None
@@ -1998,7 +2265,7 @@ def _triton_rmsnorm_scaled_candidate(
     ) -> tuple[GraphOperand, GraphOperand, GraphOperand, GraphOperand, GraphOperand] | None:
         if (
             rmsnorm.kind != "op"
-            or rmsnorm.op not in {"_rmsnorm", "__triton_rmsnorm_noscale"}
+            or rmsnorm.op not in norm_ops
             or len(rmsnorm.args) < 4
         ):
             return None
@@ -2041,10 +2308,11 @@ def _rewrite_triton_rmsnorm_scaled_intrinsics(graph: GraphProgram) -> GraphProgr
         new_nodes: list[GraphNode] = []
         for node in module.nodes:
             output_provenance = local_provenance.get(node.outputs[0].name) if len(node.outputs) == 1 else None
-            inputs = _triton_rmsnorm_scaled_candidate(
+            inputs = _rmsnorm_scaled_candidate(
                 node,
                 output_provenance=output_provenance,
                 provenance_to_operand=provenance_to_operand,
+                norm_ops=frozenset({"_rmsnorm", "__triton_rmsnorm_noscale"}),
             )
             if inputs is None:
                 new_nodes.append(node)
@@ -2230,7 +2498,45 @@ def _rewrite_triton_rmsnorm_noscale_intrinsics(graph: GraphProgram) -> GraphProg
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
-def _rewrite_triton_swiglu_activation_intrinsics(graph: GraphProgram) -> GraphProgram:
+def _rewrite_triton_layernorm_intrinsics(graph: GraphProgram) -> GraphProgram:
+    provenance = infer_graph_provenance(graph)
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        local_provenance = provenance.module_local_provenance.get(module.name, {})
+        provenance_to_operand = _module_provenance_to_operand_map(
+            module,
+            local_provenance=local_provenance,
+        )
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            output_provenance = local_provenance.get(node.outputs[0].name) if len(node.outputs) == 1 else None
+            inputs = _triton_layernorm_candidate(
+                node,
+                output_provenance=output_provenance,
+                provenance_to_operand=provenance_to_operand,
+            )
+            if inputs is None:
+                new_nodes.append(node)
+                continue
+            changed = True
+            new_nodes.append(
+                replace(
+                    node,
+                    op=GraphOp("__triton_layernorm"),
+                    inputs=inputs,
+                    attrs={},
+                )
+            )
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rewrite_swiglu_activation_intrinsics(
+    graph: GraphProgram,
+    *,
+    op_name: str,
+) -> GraphProgram:
     provenance = infer_graph_provenance(graph)
     changed = False
     new_modules: list[GraphModule] = []
@@ -2259,7 +2565,50 @@ def _rewrite_triton_swiglu_activation_intrinsics(graph: GraphProgram) -> GraphPr
             new_nodes.append(
                 replace(
                     mul_node,
-                    op=GraphOp("__triton_swiglu_activation"),
+                    op=GraphOp(op_name),
+                    inputs=inputs,
+                    attrs={},
+                )
+            )
+            index += 1
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rewrite_sigmoid_gated_mul_intrinsics(
+    graph: GraphProgram,
+    *,
+    op_name: str,
+) -> GraphProgram:
+    provenance = infer_graph_provenance(graph)
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        local_provenance = provenance.module_local_provenance.get(module.name, {})
+        provenance_to_operand = _module_provenance_to_operand_map(
+            module,
+            local_provenance=local_provenance,
+        )
+        new_nodes: list[GraphNode] = []
+        index = 0
+        while index < len(module.nodes):
+            node = module.nodes[index]
+            output_provenance = local_provenance.get(node.outputs[0].name) if len(node.outputs) == 1 else None
+            inputs = _triton_sigmoid_gated_mul_candidate(
+                node,
+                output_provenance=output_provenance,
+                provenance_to_operand=provenance_to_operand,
+            )
+            if inputs is None:
+                new_nodes.append(node)
+                index += 1
+                continue
+            mul_node = node
+            changed = True
+            new_nodes.append(
+                replace(
+                    mul_node,
+                    op=GraphOp(op_name),
                     inputs=inputs,
                     attrs={},
                 )
@@ -5207,14 +5556,34 @@ def _rewrite_torch_topk_normalize_intrinsics(graph: GraphProgram) -> GraphProgra
     has_candidate_shape = False
     for module in graph.modules:
         names = [node.op.name for node in module.nodes]
+        cumsum_names = {"_cumsum", "Tensor.cumsum"}
+        slice_names = {"_slice", "Tensor.slice"}
+        cast_names = {"_cast_like", "Tensor.cast_like"}
+        div_names = {"core.binary./", "_div"}
         for index in range(len(names)):
-            if names[index : index + 4] == ["_cumsum", "_slice", "core.binary./", "_cast_like"]:
+            if (
+                names[index] in cumsum_names
+                and index + 3 < len(names)
+                and names[index + 2] in slice_names
+                and names[index + 3] in div_names
+            ):
                 has_candidate_shape = True
                 break
-            if names[index : index + 4] == ["_cumsum", "_slice", "_div", "_cast_like"]:
+            if (
+                names[index] in cumsum_names
+                and index + 2 < len(names)
+                and names[index + 1] in slice_names
+                and names[index + 2] in cast_names
+            ):
                 has_candidate_shape = True
                 break
-            if names[index : index + 3] == ["_cumsum", "_slice", "_cast_like"]:
+            if (
+                names[index] in cumsum_names
+                and index + 3 < len(names)
+                               and names[index + 1] in slice_names
+                and names[index + 2] in div_names
+                and names[index + 3] in cast_names
+            ):
                 has_candidate_shape = True
                 break
         if has_candidate_shape:
@@ -5886,46 +6255,140 @@ def _rewrite_jax_rope_intrinsics(
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
-def _rewrite_mlx_rmsnorm_scaled_intrinsics(graph: GraphProgram) -> GraphProgram:
-    modules_by_name = {m.name: m for m in graph.modules}
+_RMSNORM_SCALE_PRIMITIVE_ARITIES = {"_rmsnorm": 4, "_params_param": 1, "_mul": 2, "core.binary.*": 2}
+
+
+def _rmsnorm_scale_expression_is_safe(
+    node: GraphNode | GraphExpr,
+    *,
+    modules_by_name: Mapping[str, GraphModule],
+    active_modules: frozenset[str] = frozenset(),
+) -> bool:
+    """Prove a wrapper contains only the matched operations, with no lost checks."""
+    if node.attrs:
+        return False
+    callee = modules_by_name.get(node.op.name)
+    if callee is None:
+        if _RMSNORM_SCALE_PRIMITIVE_ARITIES.get(node.op.name) != len(node.inputs):
+            return False
+    else:
+        if callee.name in active_modules or len(callee.outputs) != 1 or len(callee.inputs) != len(node.inputs):
+            return False
+        active_modules = active_modules | {callee.name}
+        needed: set[str] = set()
+        _operand_refs(callee.outputs[0], needed)
+        for inner in reversed(callee.nodes):
+            # An unused parameter read can still fail. Never drop it merely
+            # because it does not contribute to the returned expression.
+            if not any(output.name in needed for output in inner.outputs):
+                return False
+            if not _rmsnorm_scale_expression_is_safe(
+                inner, modules_by_name=modules_by_name, active_modules=active_modules,
+            ):
+                return False
+            for operand in inner.inputs:
+                _operand_refs(operand, needed)
+        # Dead-formal pruning already removes arguments that are safe to drop.
+        # Remaining unused inputs can carry required caller-side evaluations,
+        # including parameter reads forwarded through another wrapper.
+        if any(formal.name not in needed for formal in callee.inputs):
+            return False
+        if isinstance(callee.outputs[0], GraphExpr) and not _rmsnorm_scale_expression_is_safe(
+            callee.outputs[0], modules_by_name=modules_by_name, active_modules=active_modules,
+        ):
+            return False
+    return all(
+        not isinstance(operand, GraphExpr) or _rmsnorm_scale_expression_is_safe(
+            operand, modules_by_name=modules_by_name, active_modules=active_modules,
+        )
+        for operand in node.inputs
+    )
+
+
+def _rewrite_mlx_rmsnorm_scaled_intrinsics(
+    graph: GraphProgram, *, dead_temp_elimination: bool,
+) -> GraphProgram:
+    provenance = infer_graph_provenance(graph)
+    modules_by_name = {module.name: module for module in graph.modules}
+    module_effects = infer_graph_module_effects(graph.modules)
+    globals_by_provenance = {
+        GraphProvenance("global", name=module.name): GraphValueRef(
+            module.name, graph_operand_type(module.outputs[0]),
+        )
+        for module in graph.modules if module.is_global_binding and not module.inputs and len(module.outputs) == 1
+    }
     changed = False
     new_modules: list[GraphModule] = []
     for module in graph.modules:
-        if (
-            module.name in ("NN.rmsnorm", "NN.rmsnorm__s1")
-            and len(module.nodes) == 2
-            and module.nodes[0].op.name in ("NN.rmsnorm_noscale", "NN.rmsnorm_noscale__s1")
-            and module.nodes[1].op.name == "Params.param_scale"
-            and len(module.nodes[1].inputs) >= 2
-        ):
-            rmsnorm_node = module.nodes[0]
-            param_scale_node = module.nodes[1]
-            x = rmsnorm_node.inputs[0]
-            scale_path = param_scale_node.inputs[1]
-            rmsnorm_noscale_mod = modules_by_name.get(rmsnorm_node.op.name)
-            if (
-                rmsnorm_noscale_mod is not None
-                and len(rmsnorm_noscale_mod.nodes) == 1
-                and rmsnorm_noscale_mod.nodes[0].op.name == "_rmsnorm"
-                and len(rmsnorm_noscale_mod.nodes[0].inputs) >= 2
-            ):
-                eps = rmsnorm_noscale_mod.nodes[0].inputs[1]
-            else:
-                eps = GraphLiteral(value=1e-06, type_expr=TypeFloat())
-            new_node = replace(
-                param_scale_node,
+        local_provenance = provenance.module_symbolic_local_provenance.get(module.name, {})
+        provenance_to_operand = _module_provenance_to_operand_map(
+            module, local_provenance=local_provenance,
+        )
+        shadowed = {value.name for value in module.inputs} | {
+            output.name for node in module.nodes for output in node.outputs
+        }
+        visible_globals = {
+            key: value for key, value in globals_by_provenance.items() if value.name not in shadowed
+        }
+        provenance_to_operand.update(visible_globals)
+        available_values = {value.name for value in module.inputs} | {
+            value.name for value in visible_globals.values()
+        }
+        new_nodes: list[GraphNode] = []
+        for index, node in enumerate(module.nodes):
+            output_provenance = local_provenance.get(node.outputs[0].name) if len(node.outputs) == 1 else None
+            inputs = _rmsnorm_scaled_candidate(
+                node,
+                output_provenance=output_provenance,
+                provenance_to_operand=provenance_to_operand,
+                norm_ops=frozenset({"_rmsnorm"}),
+            )
+            required_values: set[str] = set()
+            for operand in inputs or ():
+                _operand_refs(operand, required_values)
+            inputs_available = required_values <= available_values
+            available_values.update(output.name for output in node.outputs)
+            # The module-wide provenance map can select an equivalent value
+            # produced later. A replacement must only use preceding bindings.
+            if not inputs_available:
+                new_nodes.append(node)
+                continue
+            # Only the explicitly FP32-accumulating, last-axis form is eligible.
+            # The emitter checks runtime dtype/scale shape before using the
+            # weighted kernel; other layouts retain normalize-then-multiply.
+            # Provenance interns numerically equal literals (True and 1).
+            if inputs is None or output_provenance is None or not _is_literal_value(inputs[4], True):
+                new_nodes.append(node)
+                continue
+            if not _rmsnorm_scale_expression_is_safe(node, modules_by_name=modules_by_name):
+                new_nodes.append(node)
+                continue
+            x, scale, eps, _, _ = inputs
+            rewritten = replace(
+                node,
                 op=GraphOp("__mlx_rmsnorm_scaled"),
-                inputs=(
-                    x,
-                    scale_path,
-                    eps,
-                ),
+                inputs=(x, scale, eps),
                 attrs={},
             )
-            new_modules.append(replace(module, nodes=(new_node,)))
+            # Fusion must replace a normalization, not add another reduction
+            # while its unscaled result remains live (possibly through aliases).
+            normalization = next(
+                arg for arg in output_provenance.args if arg.op == "_rmsnorm"
+            )
+            candidate = replace(
+                module, nodes=(*new_nodes, rewritten, *module.nodes[index + 1:]),
+            )
+            if dead_temp_elimination:
+                candidate = _dead_temp_eliminate_module(candidate, module_effects=module_effects)
+            if any(
+                local_provenance.get(output.name) == normalization
+                for remaining in candidate.nodes for output in remaining.outputs
+            ):
+                new_nodes.append(node)
+                continue
+            new_nodes.append(rewritten)
             changed = True
-        else:
-            new_modules.append(module)
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
@@ -5940,6 +6403,7 @@ def _rewrite_torch_rmsnorm_scaled_intrinsics(graph: GraphProgram) -> GraphProgra
             and module.nodes[0].op.name in ("NN.rmsnorm_noscale", "NN.rmsnorm_noscale__s1")
             and module.nodes[1].op.name == "Params.param_scale"
             and len(module.nodes[1].inputs) >= 2
+            and all(isinstance(out, GraphValue) for out in module.outputs)
         ):
             rmsnorm_node = module.nodes[0]
             param_scale_node = module.nodes[1]
@@ -7650,6 +8114,294 @@ def _rewrite_neutral_fused_qk_norm_rope(graph: GraphProgram, *, target: str | No
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
+def _rewrite_rmsnorm_noscale_module_calls(
+    graph: GraphProgram,
+    *,
+    op_name: str,
+) -> GraphProgram:
+    modules_by_name = {m.name: m for m in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        if module.name in ("NN.rmsnorm_noscale", "NN.rmsnorm_noscale__s1"):
+            new_modules.append(module)
+            continue
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            if (
+                node.op.name not in ("NN.rmsnorm_noscale", "NN.rmsnorm_noscale__s1")
+                or len(node.outputs) != 1
+                or node.attrs
+            ):
+                new_nodes.append(node)
+                continue
+            callee = modules_by_name.get(node.op.name)
+            if callee is None or len(callee.nodes) != 1:
+                new_nodes.append(node)
+                continue
+            rmsnorm_node = callee.nodes[0]
+            if rmsnorm_node.op.name != "_rmsnorm" or len(rmsnorm_node.inputs) < 4:
+                new_nodes.append(node)
+                continue
+            formal_to_actual = {
+                formal.name: actual
+                for formal, actual in zip(callee.inputs, node.inputs, strict=False)
+            }
+            x = formal_to_actual.get("x")
+            if x is None:
+                new_nodes.append(node)
+                continue
+            eps = formal_to_actual.get(
+                "eps",
+                rmsnorm_node.inputs[1]
+                if len(rmsnorm_node.inputs) > 1
+                else GraphLiteral(value=1e-06, type_expr=TypeFloat()),
+            )
+            dim = formal_to_actual.get(
+                "dim",
+                rmsnorm_node.inputs[2]
+                if len(rmsnorm_node.inputs) > 2
+                else GraphLiteral(value=None, type_expr=None),
+            )
+            cast_float = formal_to_actual.get(
+                "cast_float",
+                rmsnorm_node.inputs[3]
+                if len(rmsnorm_node.inputs) > 3
+                else GraphLiteral(value=False, type_expr=TypeBool()),
+            )
+            new_nodes.append(
+                replace(
+                    node,
+                    op=GraphOp(op_name),
+                    inputs=(x, eps, dim, cast_float),
+                    attrs={},
+                )
+            )
+            changed = True
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rewrite_add_rmsnorm_noscale_intrinsics(
+    graph: GraphProgram,
+    *,
+    rmsnorm_op: str,
+    fused_op: str,
+) -> GraphProgram:
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        producer: dict[str, GraphNode] = {}
+        for node in module.nodes:
+            for out in node.outputs:
+                producer[out.name] = node
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            if (
+                node.op.name == rmsnorm_op
+                and len(node.inputs) >= 4
+                and len(node.outputs) == 1
+                and not node.attrs
+            ):
+                x_operand = node.inputs[0]
+                if isinstance(x_operand, GraphValueRef):
+                    add_node = producer.get(x_operand.name)
+                    if (
+                        add_node is not None
+                        and add_node.op.name == "core.binary.+"
+                        and len(add_node.inputs) == 2
+                    ):
+                        eps = node.inputs[1]
+                        dim = node.inputs[2]
+                        cast_float = node.inputs[3]
+                        new_nodes.append(
+                            replace(
+                                node,
+                                op=GraphOp(fused_op),
+                                inputs=(add_node.inputs[0], add_node.inputs[1], eps, dim, cast_float),
+                                attrs={},
+                            )
+                        )
+                        changed = True
+                        continue
+            new_nodes.append(node)
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rewrite_split_swiglu_intrinsics(
+    graph: GraphProgram,
+    *,
+    swiglu_op: str,
+    fused_op: str,
+) -> GraphProgram:
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        producer: dict[str, GraphNode] = {}
+        for node in module.nodes:
+            for out in node.outputs:
+                producer[out.name] = node
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            if (
+                node.op.name == swiglu_op
+                and len(node.inputs) == 2
+                and len(node.outputs) == 1
+                and not node.attrs
+            ):
+                gate_ref = node.inputs[0]
+                up_ref = node.inputs[1]
+                if isinstance(gate_ref, GraphValueRef) and isinstance(up_ref, GraphValueRef):
+                    gate_split = producer.get(gate_ref.name)
+                    up_split = producer.get(up_ref.name)
+                    if (
+                        gate_split is not None
+                        and gate_split is up_split
+                        and gate_split.op.name == "_split"
+                        and len(gate_split.outputs) == 2
+                        and gate_split.outputs[0].name == gate_ref.name
+                        and gate_split.outputs[1].name == up_ref.name
+                        and len(gate_split.inputs) >= 3
+                    ):
+                        tensor_in = gate_split.inputs[0]
+                        dim_in = gate_split.inputs[1]
+                        sizes_expr = gate_split.inputs[2]
+                        if isinstance(sizes_expr, GraphExpr) and len(sizes_expr.inputs) >= 2:
+                            size0 = sizes_expr.inputs[0]
+                            size1 = sizes_expr.inputs[1]
+                            new_nodes.append(
+                                replace(
+                                    node,
+                                    op=GraphOp(fused_op),
+                                    inputs=(tensor_in, dim_in, size0, size1),
+                                    attrs={},
+                                )
+                            )
+                            changed = True
+                            continue
+            new_nodes.append(node)
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
+def _rewrite_sigmoid_gated_merge_intrinsics(
+    graph: GraphProgram,
+    *,
+    sigmoid_op: str,
+    fused_op: str,
+) -> GraphProgram:
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        producer: dict[str, GraphNode] = {}
+        use_count: dict[str, int] = {}
+        node_by_output: dict[str, int] = {}
+        for idx, node in enumerate(module.nodes):
+            for out in node.outputs:
+                producer[out.name] = node
+                node_by_output[out.name] = idx
+                use_count[out.name] = 0
+        for node in module.nodes:
+            for inp in node.inputs:
+                if isinstance(inp, GraphValueRef):
+                    use_count[inp.name] = use_count.get(inp.name, 0) + 1
+                elif isinstance(inp, GraphExpr):
+                    for einp in inp.inputs:
+                        if isinstance(einp, GraphValueRef):
+                            use_count[einp.name] = use_count.get(einp.name, 0) + 1
+
+        skip_names: set[str] = set()
+        replacements: dict[str, GraphNode] = {}
+        for node in module.nodes:
+            if (
+                node.op.name == "_reshape"
+                and len(node.inputs) >= 2
+                and len(node.outputs) == 1
+                and isinstance(node.inputs[0], GraphValueRef)
+            ):
+                permute_node = producer.get(node.inputs[0].name)
+                if (
+                    permute_node is not None
+                    and permute_node.op.name == "_permute"
+                    and len(permute_node.inputs) >= 2
+                    and isinstance(permute_node.inputs[0], GraphValueRef)
+                ):
+                    perm_dims_input = permute_node.inputs[1]
+                    perm_dims: list[int] | None = None
+                    if isinstance(perm_dims_input, GraphExpr):
+                        if (
+                            perm_dims_input.op.name == "core.list"
+                            and len(perm_dims_input.inputs) == 4
+                            and all(isinstance(d, GraphLiteral) for d in perm_dims_input.inputs)
+                        ):
+                            perm_dims = [int(perm_dims_input.inputs[i].value) for i in range(4)]
+                    elif isinstance(perm_dims_input, GraphValueRef):
+                        dims_producer = producer.get(perm_dims_input.name)
+                        if (
+                            dims_producer is not None
+                            and dims_producer.op.name == "core.list"
+                            and len(dims_producer.inputs) == 4
+                            and all(isinstance(d, GraphLiteral) for d in dims_producer.inputs)
+                        ):
+                            perm_dims = [int(dims_producer.inputs[i].value) for i in range(4)]
+                    sig_node = None
+                    if perm_dims == [0, 2, 1, 3]:
+                        sig_node = producer.get(permute_node.inputs[0].name)
+                    if (
+                        sig_node is not None
+                        and sig_node.op.name == sigmoid_op
+                        and len(sig_node.inputs) == 2
+                        and len(sig_node.outputs) == 1
+                        and use_count.get(sig_node.outputs[0].name, 0) == 1
+                    ):
+                        gate_in = sig_node.inputs[0]
+                        a_in = sig_node.inputs[1]
+                        fused_node = replace(
+                            node,
+                            op=GraphOp(fused_op),
+                            inputs=(gate_in, a_in),
+                            attrs={},
+                        )
+                        replacements[node.outputs[0].name] = fused_node
+                        skip_names.add(sig_node.outputs[0].name)
+                        skip_names.add(permute_node.outputs[0].name)
+                        permute_idx = node_by_output[permute_node.outputs[0].name]
+                        reshape_idx = node_by_output[node.outputs[0].name]
+                        for mid_idx in range(permute_idx + 1, reshape_idx):
+                            mid_node = module.nodes[mid_idx]
+                            all_inputs_internal = True
+                            for inp in mid_node.inputs:
+                                if isinstance(inp, GraphValueRef):
+                                    if inp.name not in skip_names and inp.name != permute_node.outputs[0].name:
+                                        all_inputs_internal = False
+                                        break
+                                elif isinstance(inp, GraphExpr):
+                                    for einp in inp.inputs:
+                                        if isinstance(einp, GraphValueRef) and einp.name not in skip_names and einp.name != permute_node.outputs[0].name:
+                                            all_inputs_internal = False
+                                            break
+                            if all_inputs_internal:
+                                for out in mid_node.outputs:
+                                    skip_names.add(out.name)
+                        changed = True
+
+        if not replacements and not skip_names:
+            new_modules.append(module)
+            continue
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            out_name = node.outputs[0].name if len(node.outputs) == 1 else None
+            if out_name in replacements:
+                new_nodes.append(replacements[out_name])
+            elif any(out.name in skip_names for out in node.outputs):
+                continue
+            else:
+                new_nodes.append(node)
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
 def _rewrite_assign_slice(graph: GraphProgram) -> GraphProgram:
     provenance = infer_graph_provenance(graph)
     changed = False
@@ -7919,6 +8671,210 @@ def _match_graph_binary(
     return None, None
 
 
+def _module_nodes_are_live(module: GraphModule) -> bool:
+    """Every node feeds an output, so provenance of the outputs covers all the module does."""
+    needed: set[str] = set()
+    for output in module.outputs:
+        _operand_refs(output, needed)
+    for node in reversed(module.nodes):
+        if not any(output.name in needed for output in node.outputs):
+            return False
+        for operand in (*node.inputs, *node.attrs.values()):
+            _operand_refs(operand, needed)
+    return True
+
+
+def _callee_output_facts(
+    call: GraphNode | GraphExpr,
+    *,
+    kind: str,
+    modules_by_name: Mapping[str, GraphModule],
+    provenance,
+) -> tuple[GraphModule, dict[str, GraphOperand], list[object]] | None:
+    """A call's callee, its formals mapped to the call's actuals, and the output facts of ``kind``.
+    Only for callees whose nodes all feed the one output, so that a fusion drops nothing else."""
+    callee = modules_by_name.get(call.op.name)
+    if callee is None or call.attrs or len(callee.outputs) != 1 or len(call.inputs) != len(callee.inputs):
+        return None
+    summary = provenance.module_summary_provenance.get(callee.name, ())
+    if len(summary) != 1 or not _module_nodes_are_live(callee):
+        return None
+    facts = [fact.value for fact in graph_provenance_facts(summary[0]) if fact.kind == kind]
+    actuals = {formal.name: actual for formal, actual in zip(callee.inputs, call.inputs, strict=False)}
+    return callee, actuals, facts
+
+
+def _band_dims_match(fact: GraphBandKeepFact, callee: GraphModule) -> bool:
+    """The dims the mask was built from are the lengths of its typed q, k and padding inputs."""
+    types = {formal.name: formal.type_expr for formal in callee.inputs}
+    q_type, k_type = types.get(fact.q), types.get(fact.k)
+    if not isinstance(q_type, TypeTensor) or not isinstance(k_type, TypeTensor):
+        return False
+    if len(q_type.dims) != 4 or len(k_type.dims) != 4:
+        return False
+    if (q_type.dims[0], q_type.dims[2]) != (fact.batch_dim, fact.q_dim):
+        return False
+    if (k_type.dims[0], k_type.dims[2]) != (fact.batch_dim, fact.k_dim):
+        return False
+    if fact.padding is None:
+        return True
+    pad_type = types.get(fact.padding)
+    return isinstance(pad_type, TypeTensor) and pad_type.dims == (fact.batch_dim, fact.padding_dim)
+
+
+def _same_graph_value(left: GraphOperand, right: GraphOperand) -> bool:
+    if isinstance(left, GraphValueRef) and isinstance(right, GraphValueRef):
+        return left.name == right.name
+    return left == right
+
+
+def _band_keep_call(
+    call: GraphNode | GraphExpr | None,
+    *,
+    q: GraphOperand,
+    k: GraphOperand,
+    modules_by_name: Mapping[str, GraphModule],
+    provenance,
+) -> tuple[GraphBandKeepFact, dict[str, GraphOperand]] | None:
+    """The band fact of a mask call built from the attention's own ``q`` and ``k``, with its actuals."""
+    if call is None:
+        return None
+    found = _callee_output_facts(call, kind="band_keep", modules_by_name=modules_by_name, provenance=provenance)
+    if found is None or len(found[2]) != 1:
+        return None
+    callee, actuals, (fact,) = found
+    if not _band_dims_match(fact, callee):
+        return None
+    if not _same_graph_value(actuals[fact.q], q) or not _same_graph_value(actuals[fact.k], k):
+        return None
+    return fact, actuals
+
+
+def _band_keep_operands(
+    keep: GraphOperand,
+    *,
+    q: GraphOperand,
+    k: GraphOperand,
+    definitions: Mapping[str, GraphNode],
+    modules_by_name: Mapping[str, GraphModule],
+    provenance,
+) -> tuple[GraphOperand, GraphOperand, GraphOperand] | None:
+    """The (padding_mask, window, causal) operands of a band ``keep``: a mask call, or the select
+    ``pad == null ? mask : mask with pad`` over two calls that differ only by the padding."""
+    null = GraphLiteral(value=None, type_expr=TypeNull())
+
+    def call_of(operand: GraphOperand) -> GraphNode | GraphExpr | None:
+        if isinstance(operand, GraphValueRef):
+            return definitions.get(operand.name)
+        return operand if isinstance(operand, GraphExpr) else None
+
+    def band_of(operand: GraphOperand) -> tuple[GraphBandKeepFact, dict[str, GraphOperand]] | None:
+        return _band_keep_call(call_of(operand), q=q, k=k, modules_by_name=modules_by_name, provenance=provenance)
+
+    def window_of(fact: GraphBandKeepFact, actuals: Mapping[str, GraphOperand]) -> GraphOperand:
+        if fact.window is None:
+            return null
+        if fact.window.kind == "input":
+            return actuals[fact.window.name]
+        return GraphLiteral(value=fact.window.value, type_expr=TypeInt())
+
+    def causal_of(fact: GraphBandKeepFact) -> GraphOperand:
+        return GraphLiteral(value=fact.causal, type_expr=TypeBool())
+
+    call = call_of(keep)
+    if call is None:
+        return None
+    if call.op.name != "core.select":
+        band = band_of(keep)
+        if band is None:
+            return None
+        fact, actuals = band
+        padding = actuals[fact.padding] if fact.padding is not None else null
+        return padding, window_of(fact, actuals), causal_of(fact)
+
+    if len(call.inputs) != 3 or call.attrs:
+        return None
+    condition, unmasked, masked = call.inputs
+    condition_call = call_of(condition)
+    if condition_call is None or condition_call.op.name != "core.binary.==" or len(condition_call.inputs) != 2:
+        return None
+    pad, none = condition_call.inputs
+    if not _is_literal_value(none, None):
+        return None
+    plain, padded = band_of(unmasked), band_of(masked)
+    if plain is None or padded is None:
+        return None
+    (plain_fact, plain_actuals), (padded_fact, padded_actuals) = plain, padded
+    if plain_fact.padding is not None or padded_fact.padding is None or plain_fact.causal != padded_fact.causal:
+        return None
+    if not _same_graph_value(padded_actuals[padded_fact.padding], pad):
+        return None
+    window = window_of(plain_fact, plain_actuals)
+    if not _same_graph_value(window, window_of(padded_fact, padded_actuals)):
+        return None
+    return pad, window, causal_of(plain_fact)
+
+
+def _band_sdpa_inputs(
+    call: GraphNode,
+    *,
+    definitions: Mapping[str, GraphNode],
+    modules_by_name: Mapping[str, GraphModule],
+    provenance,
+) -> tuple[GraphOperand, ...] | None:
+    """The __mlx_sdpa_band operands of a call whose callee is plain scaled dot-product attention
+    and whose keep mask is proven to be a band, else None. The mask must still be a call: a mask
+    inlined into its caller stays a dense mask, which is slower but correct."""
+    found = _callee_output_facts(call, kind="sdpa_gqa", modules_by_name=modules_by_name, provenance=provenance)
+    if found is None:
+        return None
+    _, actuals, facts = found
+    for fact in facts:
+        if not isinstance(fact, GraphSdpaGqaFact) or not fact.default_scale:
+            continue
+        # Any other input is an option the kernel would drop: the fact also holds on the null
+        # branch of an optional input. Specialization removes the options a call does not pass.
+        if set(actuals) != {fact.q, fact.k, fact.v, fact.keep}:
+            continue
+        band = _band_keep_operands(
+            actuals[fact.keep],
+            q=actuals[fact.q],
+            k=actuals[fact.k],
+            definitions=definitions,
+            modules_by_name=modules_by_name,
+            provenance=provenance,
+        )
+        if band is not None:
+            return (actuals[fact.q], actuals[fact.k], actuals[fact.v], *band)
+    return None
+
+
+def _rewrite_mlx_sdpa_band_intrinsics(graph: GraphProgram) -> GraphProgram:
+    """Attention over a keep mask proven to be a band becomes __mlx_sdpa_band on the same inputs:
+    the backend builds the band the mask describes, or none, instead of the dense mask. The
+    branches of a select are modules by now, so their calls are nodes too."""
+    provenance = infer_graph_provenance(graph)
+    modules_by_name = {module.name: module for module in graph.modules}
+    changed = False
+    new_modules: list[GraphModule] = []
+    for module in graph.modules:
+        definitions = {node.outputs[0].name: node for node in module.nodes if len(node.outputs) == 1}
+        new_nodes: list[GraphNode] = []
+        for node in module.nodes:
+            inputs = None
+            if len(node.outputs) == 1:
+                inputs = _band_sdpa_inputs(
+                    node, definitions=definitions, modules_by_name=modules_by_name, provenance=provenance,
+                )
+            if inputs is None:
+                new_nodes.append(node)
+                continue
+            new_nodes.append(replace(node, op=GraphOp("__mlx_sdpa_band"), inputs=inputs, attrs={}))
+            changed = True
+        new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    return replace(graph, modules=tuple(new_modules)) if changed else graph
+
+
 def _is_literal_value(operand: GraphOperand | None, value: object) -> bool:
     return isinstance(operand, GraphLiteral) and operand.value == value
 
@@ -8005,7 +8961,7 @@ def _eliminate_gqa_repeat_for_sdpa(graph: GraphProgram) -> GraphProgram:
     return replace(graph, modules=tuple(new_modules)) if changed else graph
 
 
-_PAGED_ATTENTION_CACHE_UPDATE_OPS = ("Cache.update",)
+_PAGED_ATTENTION_CACHE_UPDATE_OPS = ("Cache.update", "Cache.update_keep", "Cache.update_kv")
 
 
 def _is_torch_paged_cache_update_call(node: GraphNode) -> bool:
@@ -8015,7 +8971,10 @@ def _is_torch_paged_cache_update_call(node: GraphNode) -> bool:
     not the stored concatenation the attention consumes.  The builtin is
     part of the supported builtins surface (like the SDPA callee names the
     backend SDPA rewrites match), and the full attention-site pattern it
-    must appear in makes the recognition unambiguous.
+    must appear in makes the recognition unambiguous.  The wrapper family
+    (``Cache.update_keep``/``Cache.update_kv``) counts too; a ``keep``
+    window that truncates the stored cache is validated separately
+    (see :func:`_require_paged_cache_keep_vacuous`).
     """
     return any(
         node.op.name == name or node.op.name.startswith(f"{name}__")
@@ -8023,9 +8982,97 @@ def _is_torch_paged_cache_update_call(node: GraphNode) -> bool:
     )
 
 
+def _paged_cache_update_base_name(op_name: str) -> str:
+    return op_name.split("__", 1)[0]
+
+
+def _paged_cache_update_formal_index(
+    callee: GraphModule | None,
+    formal_name: str,
+    modules_by_name: Mapping[str, GraphModule],
+) -> int | None:
+    """Position of a cache-update formal by name.
+
+    Specialization clones may prune formals but keep names; cond-branch
+    clones rename them while preserving the base arity, so for those fall
+    back to the base builtin's position when the arity still matches.
+    """
+    if callee is None:
+        return None
+    names = [formal.name for formal in callee.inputs]
+    if formal_name in names:
+        return names.index(formal_name)
+    base_name = _paged_cache_update_base_name(callee.name)
+    if base_name in _PAGED_ATTENTION_CACHE_UPDATE_OPS:
+        base = modules_by_name.get(base_name)
+        if base is not None and len(base.inputs) == len(callee.inputs):
+            base_names = [formal.name for formal in base.inputs]
+            if formal_name in base_names:
+                return base_names.index(formal_name)
+    return None
+
+
+def _require_paged_cache_keep_vacuous(
+    update_node: GraphNode,
+    callee: GraphModule,
+    *,
+    module: GraphModule,
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+    modules_by_name: Mapping[str, GraphModule],
+) -> None:
+    """A cache update may keep (truncate) the stored cache only provably never.
+
+    The paged pool retains every stored position; a genuine keep window is
+    how models spell sliding-window layers, and serving them with full
+    retention would silently change attention semantics. The vacuity rule
+    matches the masking-window rule: the keep must be unbound/null, the
+    same runtime value as the declared mask capacity, or a source constant
+    at least the capacity.
+    """
+    if _paged_cache_update_base_name(update_node.op.name) != "Cache.update_keep":
+        return
+    index = _paged_cache_update_formal_index(callee, "keep", modules_by_name)
+    if index is None:
+        raise ValueError(
+            f"__torch_paged_attention: cache update {update_node.op.name!r} in module "
+            f"{module.name!r} has no recognizable keep formal; the paged runtime cannot "
+            "validate whether the update truncates its cache"
+        )
+    if index >= len(update_node.inputs):
+        return
+    actual = update_node.inputs[index]
+    if isinstance(actual, GraphLiteral) and actual.value is None:
+        return
+    keep_root = _resolve_paged_value_root(actual, module.name, resolve_context)
+    if (
+        keep_root is not None
+        and capacity_root is not None
+        and _paged_root_at_least(keep_root, capacity_root)
+    ):
+        return
+    raise ValueError(
+        f"__torch_paged_attention: cache update {update_node.op.name!r} in module "
+        f"{module.name!r} binds a non-null keep window; the paged runtime retains the "
+        "full cache and cannot serve cache-truncating (sliding-window) layers — "
+        "compile this model with the inference profile"
+    )
+
+
 def _torch_paged_repeat_source_operand(node: GraphNode) -> GraphOperand | None:
-    """Source operand of a KV-head repeat (primitive or Tensor.repeat call)."""
-    if node.op.name in {"_repeat", "Tensor.repeat"} and len(node.inputs) >= 2:
+    """Source operand of a KV-head repeat (primitive or Tensor.repeat call).
+
+    Matches specialized variants too (``Tensor.repeat__spec_N``): inlined
+    loop bodies specialize the repeat callee, and constant repeat-count
+    arguments may be pruned from the clone's signature — so only the name
+    gates here; the source must still trace to a cache update for the
+    rewrite to apply.  Same recognition style as
+    :func:`_is_torch_paged_cache_update_call`.
+    """
+    if any(
+        node.op.name == name or node.op.name.startswith(f"{name}__")
+        for name in ("_repeat", "Tensor.repeat")
+    ) and node.inputs:
         return node.inputs[0]
     return None
 
@@ -8035,13 +9082,21 @@ def _trace_fresh_kv_for_paged_attention(
     v_operand: GraphOperand,
     *,
     nodes_by_output: Mapping[str, GraphNode],
+    modules_by_name: Mapping[str, GraphModule],
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+    module: GraphModule,
 ) -> tuple[GraphNode, GraphOperand, GraphOperand] | None:
     """Trace attention K/V back to the fresh (pre-store) cache-update operands.
 
     The attention consumes the stored concatenation expanded to the query
     head count; the paged primitive wants the un-expanded fresh K/V the
     cache update stores.  Both operands must trace to the *same* update
-    call (through an optional GQA head-axis repeat).
+    call (through an optional GQA head-axis repeat).  The update may be the
+    plain ``Cache.update`` or a wrapper-family call
+    (``Cache.update_keep``/``Cache.update_kv``); a wrapper whose ``keep``
+    genuinely truncates the cache is rejected loudly by
+    :func:`_require_paged_cache_keep_vacuous`.
     """
 
     def producer(operand: GraphOperand) -> GraphNode | None:
@@ -8061,9 +9116,27 @@ def _trace_fresh_kv_for_paged_attention(
     v_node = through_repeat(producer(v_operand))
     if k_node is None or v_node is None or k_node is not v_node:
         return None
-    if not _is_torch_paged_cache_update_call(k_node) or len(k_node.inputs) < 3 or len(k_node.outputs) < 3:
+    if not _is_torch_paged_cache_update_call(k_node):
         return None
-    return k_node, k_node.inputs[1], k_node.inputs[2]
+    k_index = _paged_cache_update_formal_index(
+        modules_by_name.get(k_node.op.name), "k", modules_by_name
+    )
+    v_index = _paged_cache_update_formal_index(
+        modules_by_name.get(k_node.op.name), "v", modules_by_name
+    )
+    if k_index is None or v_index is None:
+        return None
+    if k_index >= len(k_node.inputs) or v_index >= len(k_node.inputs):
+        return None
+    _require_paged_cache_keep_vacuous(
+        k_node,
+        modules_by_name.get(k_node.op.name),
+        module=module,
+        resolve_context=resolve_context,
+        capacity_root=capacity_root,
+        modules_by_name=modules_by_name,
+    )
+    return k_node, k_node.inputs[k_index], k_node.inputs[v_index]
 
 
 def _maybe_rewrite_node_to_paged_attention(
@@ -8074,6 +9147,8 @@ def _maybe_rewrite_node_to_paged_attention(
     modules_by_name: Mapping[str, GraphModule],
     provenance,
     nodes_by_output: Mapping[str, GraphNode],
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
 ) -> GraphNode | None:
     """Rewrite one cache-threaded attention site to the paged primitive.
 
@@ -8118,7 +9193,15 @@ def _maybe_rewrite_node_to_paged_attention(
                 f"{intrinsic} requires the default attention scale; "
                 f"module {module.name!r} site {node.id!r} uses a custom scale"
             )
-        traced = _trace_fresh_kv_for_paged_attention(k, v, nodes_by_output=nodes_by_output)
+        traced = _trace_fresh_kv_for_paged_attention(
+            k,
+            v,
+            nodes_by_output=nodes_by_output,
+            modules_by_name=modules_by_name,
+            resolve_context=resolve_context,
+            capacity_root=capacity_root,
+            module=module,
+        )
         if traced is None:
             raise ValueError(
                 f"{intrinsic} could not trace K/V of module {module.name!r} "
@@ -8152,29 +9235,363 @@ def _check_conflicting_paged_intrinsics(
 # own prefill mask, so it must know which masking semantics the model
 # declared. The masking builtins are the standard-library interface for that
 # declaration: matching their module names is semantic-interface matching
-# (like op codes), not model-family inference. Suffixes cover the
-# specialization structure (top level + keep/masked bodies); hoisted
-# ``__cond_else_`` selects are internal control flow, not builtin calls.
+# (like op codes), not model-family inference. The plain (q/k) and for-input
+# variants are both part of that interface — layers may build per-layer masks
+# with the plain form while the model builds the prefill mask with the
+# for-input form. Suffixes cover the variant and specialization structure
+# (top level + keep/masked bodies + ``__``-suffixed specialization clones);
+# hoisted ``__cond_else_`` selects are internal control flow, not builtin
+# calls.
 _PAGED_PREFILL_MASKING_FAMILIES: tuple[tuple[str, str], ...] = (
-    ("Masking.causal_mask_for_input", "causal"),
-    ("Masking.bidirectional_mask_for_input", "prefixlm"),
+    ("Masking.causal_mask", "causal"),
+    ("Masking.bidirectional_mask", "prefixlm"),
 )
-_PAGED_PREFILL_MASKING_SUFFIXES: tuple[str, ...] = ("", "_keep", "_masked")
+_PAGED_PREFILL_MASKING_SUFFIXES: tuple[str, ...] = (
+    "",
+    "_keep",
+    "_masked",
+    "_for_input",
+    "_for_input_keep",
+    "_for_input_masked",
+)
 
 
 def _match_masking_builtin_family(op_name: str) -> str | None:
+    base = op_name.split("__", 1)[0]
     for prefix, mode in _PAGED_PREFILL_MASKING_FAMILIES:
-        if op_name.startswith(prefix) and op_name[len(prefix) :] in _PAGED_PREFILL_MASKING_SUFFIXES:
+        if base.startswith(prefix) and base[len(prefix) :] in _PAGED_PREFILL_MASKING_SUFFIXES:
             return mode
     return None
 
 
-def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | None:
-    """A bound non-null window actual means a genuinely banded mask.
+# --- compile-time value roots for paged vacuity proofs ----------------------
+#
+# The paged profile accepts a masking window or a cache-keep window only when
+# it is *provably* vacuous. Dim symbols are bound at runtime and ``Config.*``
+# nodes carry only their default, so two values may be compared only when
+# they are demonstrably the same runtime value: the same global symbol, the
+# same config key with the same default, or two plain source literals.
+# Anything else stays unknown and keeps the loud rejection — no silent
+# acceptance.
 
-    The paged kernel has no banded masking; a vacuous full-capacity window is
-    spelled by simply not passing one (specialization drops the formal), so
-    anything still bound here is a real band and must not reach the kernel.
+_PAGED_CONFIG_VALUE_OPS = frozenset(
+    {"Config.value", "Config.int", "Config.dim", "Config.float", "Config.str", "Config.bool"}
+)
+_PAGED_BINARY_OPS = frozenset({"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "and", "or"})
+_PAGED_RESOLVE_MAX_DEPTH = 24
+_PAGED_CONFIG_NO_DEFAULT = ("no-default",)
+
+
+@dataclass
+class _PagedResolveContext:
+    """Lazy call-graph and per-module output maps for paged constant proofs."""
+
+    modules_by_name: dict[str, GraphModule]
+
+    def __post_init__(self) -> None:
+        self._call_sites: dict[str, list[tuple[str, GraphNode | GraphExpr]]] = {}
+        self._nodes_by_output: dict[str, dict[str, GraphNode]] = {}
+        self._memo: dict[tuple[str, int], tuple | None] = {}
+
+    def call_sites_of(self, callee_name: str) -> list[tuple[str, GraphNode | GraphExpr]]:
+        """Every ``(module name, call)`` invoking ``callee_name``.
+
+        Covers node-level calls and module calls nested in select/inline
+        expressions, including module-output expressions; formal threading
+        is only sound when every call site is accounted for.
+        """
+        sites = self._call_sites.get(callee_name)
+        if sites is None:
+            sites = [
+                (module_name, call)
+                for module in self.modules_by_name.values()
+                for module_name, op_name, call in _paged_scan_call_sites(module)
+                if op_name == callee_name
+            ]
+            self._call_sites[callee_name] = sites
+        return sites
+
+    def nodes_by_output(self, module_name: str) -> dict[str, GraphNode]:
+        cache = self._nodes_by_output.get(module_name)
+        if cache is None:
+            module = self.modules_by_name.get(module_name)
+            cache = (
+                {output.name: node for node in module.nodes for output in node.outputs}
+                if module is not None
+                else {}
+            )
+            self._nodes_by_output[module_name] = cache
+        return cache
+
+
+def _paged_scan_call_sites(
+    module: GraphModule,
+) -> Iterator[tuple[str, str, GraphNode | GraphExpr]]:
+    """Yield ``(module name, callee name, call)`` for every call in a module."""
+    for node in module.nodes:
+        yield module.name, node.op.name, node
+        for operand in (*node.inputs, *node.attrs.values()):
+            yield from _paged_expr_call_sites(operand, module.name)
+    for operand in module.outputs:
+        yield from _paged_expr_call_sites(operand, module.name)
+
+
+def _paged_expr_call_sites(
+    operand: GraphOperand,
+    module_name: str,
+) -> Iterator[tuple[str, str, GraphExpr]]:
+    if isinstance(operand, GraphExpr):
+        yield module_name, operand.op.name, operand
+        for item in operand.inputs:
+            yield from _paged_expr_call_sites(item, module_name)
+        for item in operand.attrs.values():
+            yield from _paged_expr_call_sites(item, module_name)
+
+
+def _resolve_paged_value_root(
+    operand: GraphOperand | GraphNode,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int = 0,
+) -> tuple | None:
+    """Resolve an operand to its paged comparison root, or ``None``.
+
+    Roots: ``("literal", value)`` for plain source constants,
+    ``("config", key, default)`` for config-keyed lookups, and
+    ``("symbol", module name)`` for global symbols whose body cannot be
+    folded here. Two operands may be treated as the same runtime value only
+    when their roots compare equal (or both are literals — see
+    :func:`_paged_root_at_least`).
+    """
+    if depth > _PAGED_RESOLVE_MAX_DEPTH:
+        return None
+    if isinstance(operand, GraphLiteral):
+        value = operand.value
+        if isinstance(value, (bool, int)):
+            return ("literal", value)
+        return None
+    memo_key = (module_name, id(operand))
+    if memo_key in context._memo:
+        return context._memo[memo_key]
+    context._memo[memo_key] = None  # cycle guard until resolved below
+    result = _resolve_paged_value_root_uncached(operand, module_name, context, depth)
+    context._memo[memo_key] = result
+    return result
+
+
+def _resolve_paged_value_root_uncached(
+    operand: GraphOperand | GraphNode,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    if isinstance(operand, GraphNode):
+        if len(operand.outputs) != 1:
+            return None
+        return _resolve_paged_call_root(
+            operand.op.name, operand.inputs, operand.attrs, module_name, context, depth + 1
+        )
+    if isinstance(operand, GraphExpr):
+        return _resolve_paged_call_root(
+            operand.op.name, operand.inputs, operand.attrs, module_name, context, depth + 1
+        )
+    if isinstance(operand, GraphValueRef):
+        module = context.modules_by_name.get(module_name)
+        if module is not None:
+            for index, formal in enumerate(module.inputs):
+                if formal.name == operand.name:
+                    return _resolve_paged_formal_root(index, module_name, context, depth + 1)
+        producer = context.nodes_by_output(module_name).get(operand.name)
+        if producer is not None:
+            if len(producer.outputs) != 1:
+                return None
+            return _resolve_paged_value_root(producer, module_name, context, depth + 1)
+        symbol = context.modules_by_name.get(operand.name)
+        if symbol is not None and not symbol.inputs and len(symbol.outputs) == 1:
+            root = _resolve_paged_value_root(symbol.outputs[0], symbol.name, context, depth + 1)
+            return root if root is not None else ("symbol", operand.name)
+    return None
+
+
+def _resolve_paged_formal_root(
+    index: int,
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    """Resolve a module formal by requiring every call site to bind the same root."""
+    sites = context.call_sites_of(module_name)
+    if not sites:
+        return None
+    resolved: tuple | None = None
+    for caller_name, site in sites:
+        if index >= len(site.inputs):
+            return None
+        root = _resolve_paged_value_root(site.inputs[index], caller_name, context, depth)
+        if root is None:
+            return None
+        if resolved is None:
+            resolved = root
+        elif resolved != root:
+            return None
+    return resolved
+
+
+def _resolve_paged_call_root(
+    op_name: str,
+    inputs: tuple[GraphOperand, ...],
+    attrs: Mapping[str, GraphOperand],
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    if op_name == "core.ascribe":
+        if len(inputs) != 1:
+            return None
+        return _resolve_paged_value_root(inputs[0], module_name, context, depth)
+    if op_name == "core.select":
+        if len(inputs) != 3:
+            return None
+        condition = _resolve_paged_value_root(inputs[0], module_name, context, depth)
+        if (
+            condition is None
+            or condition[0] != "literal"
+            or not isinstance(condition[1], (bool, int))
+        ):
+            return None
+        return _resolve_paged_value_root(
+            inputs[1] if condition[1] else inputs[2], module_name, context, depth
+        )
+    config_op_name = op_name
+    if config_op_name.startswith("_config_"):
+        # The graph layer inlines the ``Config.*`` wrappers onto their
+        # ``_config_*`` primitives (see builtins/Config.axon); the primitive
+        # has the same key/default operand shape.
+        config_op_name = "Config." + config_op_name[len("_config_") :]
+    if config_op_name in _PAGED_CONFIG_VALUE_OPS:
+        key = _paged_config_key(inputs)
+        if key is None:
+            return None
+        return ("config", key, _paged_config_default(inputs, attrs))
+    if op_name.startswith("core.binary."):
+        return _resolve_paged_binary_root(op_name, inputs, module_name, context, depth)
+    return None
+
+
+def _paged_config_key(inputs: tuple[GraphOperand, ...]) -> tuple[str, ...] | None:
+    if not inputs:
+        return None
+    key_operand = inputs[0]
+    if isinstance(key_operand, GraphPath):
+        return tuple(key_operand.parts)
+    if isinstance(key_operand, GraphLiteral) and isinstance(key_operand.value, str):
+        return (key_operand.value,)
+    return None
+
+
+def _paged_config_default(
+    inputs: tuple[GraphOperand, ...],
+    attrs: Mapping[str, GraphOperand],
+) -> tuple[str, ...]:
+    for operand in inputs[1:]:
+        if isinstance(operand, GraphLiteral):
+            return ("default", operand.value)
+    default_attr = attrs.get("default") if attrs else None
+    if isinstance(default_attr, GraphLiteral):
+        return ("default", default_attr.value)
+    return _PAGED_CONFIG_NO_DEFAULT
+
+
+def _resolve_paged_binary_root(
+    op_name: str,
+    inputs: tuple[GraphOperand, ...],
+    module_name: str,
+    context: _PagedResolveContext,
+    depth: int,
+) -> tuple | None:
+    op = op_name[len("core.binary.") :]
+    if op not in _PAGED_BINARY_OPS or len(inputs) != 2:
+        return None
+    left = _resolve_paged_value_root(inputs[0], module_name, context, depth)
+    right = _resolve_paged_value_root(inputs[1], module_name, context, depth)
+    if left is None or right is None or left[0] != "literal" or right[0] != "literal":
+        return None
+    lhs, rhs = left[1], right[1]
+    if op in ("and", "or"):
+        if not isinstance(lhs, bool) or not isinstance(rhs, bool):
+            return None
+        return ("literal", (lhs and rhs) if op == "and" else (lhs or rhs))
+    try:
+        if op == "+":
+            value = lhs + rhs
+        elif op == "-":
+            value = lhs - rhs
+        elif op == "*":
+            value = lhs * rhs
+        elif op == "/":
+            if (
+                rhs == 0
+                or isinstance(lhs, bool)
+                or isinstance(rhs, bool)
+                or lhs % rhs != 0
+            ):
+                return None
+            value = lhs // rhs
+        elif op == "==":
+            value = lhs == rhs
+        elif op == "!=":
+            value = lhs != rhs
+        elif op == "<":
+            value = lhs < rhs
+        elif op == "<=":
+            value = lhs <= rhs
+        elif op == ">":
+            value = lhs > rhs
+        elif op == ">=":
+            value = lhs >= rhs
+        else:
+            return None
+    except TypeError:
+        return None
+    return ("literal", value)
+
+
+def _paged_root_at_least(root: tuple, capacity_root: tuple) -> bool:
+    """True when ``root`` must be at least ``capacity_root`` at runtime.
+
+    Identical roots are the same runtime value. Two plain literals compare
+    numerically — source constants cannot drift with the loaded config.
+    """
+    if root == capacity_root:
+        return True
+    if root[0] == "literal" and capacity_root[0] == "literal":
+        value, capacity = root[1], capacity_root[1]
+        if isinstance(value, bool) or isinstance(capacity, bool):
+            return False
+        return value >= capacity
+    return False
+
+
+def _is_paged_mask_capacity_call(op_name: str) -> bool:
+    return op_name.split("__", 1)[0] == "Masking.mask_for_input"
+
+
+def _masking_call_window_error(
+    node: GraphNode,
+    callee: GraphModule,
+    *,
+    module_name: str,
+    resolve_context: _PagedResolveContext,
+    capacity_root: tuple | None,
+) -> str | None:
+    """A bound non-null window actual must be a provably vacuous full-capacity band.
+
+    The paged kernel has no banded masking. A window is vacuous when it can
+    never exclude a key the model may legally attend to: the window actual
+    and the declared mask capacity are the same runtime value (same symbol,
+    or same config key and default), or both are plain source constants and
+    the window is at least the capacity. Anything else is a genuine band and
+    must not reach the kernel.
     """
     for index, formal in enumerate(callee.inputs):
         if formal.name != "window":
@@ -8184,8 +9601,23 @@ def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | No
         actual = node.inputs[index]
         if isinstance(actual, GraphLiteral) and actual.value is None:
             return None
+        window_root = _resolve_paged_value_root(actual, module_name, resolve_context)
+        if (
+            window_root is not None
+            and capacity_root is not None
+            and _paged_root_at_least(window_root, capacity_root)
+        ):
+            return None
+        detail = ""
+        if (
+            window_root is not None
+            and capacity_root is not None
+            and window_root[0] == "literal"
+            and capacity_root[0] == "literal"
+        ):
+            detail = f" (window {window_root[1]} < mask capacity {capacity_root[1]})"
         return (
-            f"masking builtin {node.op.name!r} binds a non-null window; the paged "
+            f"masking builtin {node.op.name!r} binds a non-null window{detail}; the paged "
             "runtime does not support windowed (banded) masks — drop a vacuous "
             "full-capacity window from the model definition, or do not compile "
             "this model with the paged profile"
@@ -8194,54 +9626,98 @@ def _masking_call_window_error(node: GraphNode, callee: GraphModule) -> str | No
 
 
 def _scan_paged_prefill_masking(
-    graph: GraphProgram, modules_by_name: dict[str, GraphModule]
-) -> tuple[str | None, str | None]:
+    graph: GraphProgram,
+    modules_by_name: dict[str, GraphModule],
+    resolve_context: _PagedResolveContext,
+    capacity_seed: tuple | None = None,
+) -> tuple[str | None, str | None, tuple | None]:
     """Derive the prefill masking mode from the model's masking-builtin calls.
 
     Scanned while the mask chains are still live (the rewrite phase runs
-    before dead-code elimination removes them). Returns ``(mode, error)``;
-    exactly one of the two is non-None. The caller raises only when paged
-    sites were actually rewritten, so a paged-less graph is never rejected
-    for its masking.
+    before dead-code elimination removes them), across node-level calls and
+    module calls nested in select/inline expressions. Returns
+    ``(mode, error, capacity root)``; exactly one of ``mode``/``error`` is
+    non-None. The caller raises only when paged sites were actually
+    rewritten, so a paged-less graph is never rejected for its masking. The
+    capacity root feeds the vacuous-window proofs; ``capacity_seed`` carries
+    the root read from the input graph for iterations where inlining has
+    already erased the ``Masking.mask_for_input`` call.
     """
     modes: dict[str, int] = {}
     error: str | None = None
+    window_sites: list[tuple[GraphNode, GraphModule, str]] = []
+    capacity_roots: set[tuple] = set()
     for module in graph.modules:
-        for node in module.nodes:
-            mode = _match_masking_builtin_family(node.op.name)
-            if mode is None:
-                continue
-            modes[mode] = modes.get(mode, 0) + 1
-            if error is not None:
-                continue
-            callee = modules_by_name.get(node.op.name)
-            if callee is None:
-                error = (
-                    f"masking builtin call {node.op.name!r} has no callee module; "
-                    "cannot validate the paged prefill masking mode"
+        for site_module_name, op_name, call in _paged_scan_call_sites(module):
+            mode = _match_masking_builtin_family(op_name)
+            if mode is not None:
+                modes[mode] = modes.get(mode, 0) + 1
+                if error is not None:
+                    continue
+                callee = modules_by_name.get(op_name)
+                if callee is None:
+                    error = (
+                        f"masking builtin call {op_name!r} has no callee module; "
+                        "cannot validate the paged prefill masking mode"
+                    )
+                else:
+                    window_sites.append((call, callee, site_module_name))
+            elif _is_paged_mask_capacity_call(op_name):
+                callee = modules_by_name.get(op_name)
+                if callee is None:
+                    continue
+                index = next(
+                    (i for i, formal in enumerate(callee.inputs) if formal.name == "capacity"),
+                    None,
                 )
-                continue
-            error = _masking_call_window_error(node, callee)
+                if index is None or index >= len(call.inputs):
+                    continue
+                root = _resolve_paged_value_root(
+                    call.inputs[index], site_module_name, resolve_context
+                )
+                if root is not None:
+                    capacity_roots.add(root)
+    capacity_current = next(iter(capacity_roots)) if len(capacity_roots) == 1 else None
+    capacity_root = capacity_current if capacity_current is not None else capacity_seed
+    for node, callee, site_module_name in window_sites:
+        if error is not None:
+            break
+        error = _masking_call_window_error(
+            node,
+            callee,
+            module_name=site_module_name,
+            resolve_context=resolve_context,
+            capacity_root=capacity_root,
+        )
     if len(modes) > 1:
         return None, (
             "model mixes causal and bidirectional masking builtins; the paged "
             "runtime requires a single prefill masking mode per model"
-        )
+        ), capacity_root
     if not modes:
         return None, (
-            "no masking builtin call found (expected Masking.causal_mask_for_input or "
-            "Masking.bidirectional_mask_for_input); the paged runtime derives the "
+            "no masking builtin call found (expected Masking.causal_mask* or "
+            "Masking.bidirectional_mask*); the paged runtime derives the "
             "prefill masking mode from the model's masking builtins and cannot serve "
             "a model that builds its mask another way"
-        )
-    return next(iter(modes)), error
+        ), capacity_root
+    return next(iter(modes)), error, capacity_root
 
 
-def _rewrite_paged_attention_intrinsics(graph: GraphProgram, *, intrinsic: str) -> GraphProgram:
-    provenance = infer_graph_provenance(graph)
+def _rewrite_paged_attention_intrinsics(
+    graph: GraphProgram,
+    *,
+    intrinsic: str,
+    capacity_seed: tuple | None = None,
+) -> GraphProgram:
     modules_by_name = {module.name: module for module in graph.modules}
-    masking_mode, masking_error = _scan_paged_prefill_masking(graph, modules_by_name)
+    resolve_context = _PagedResolveContext(modules_by_name=modules_by_name)
+    masking_mode, masking_error, capacity_root = _scan_paged_prefill_masking(
+        graph, modules_by_name, resolve_context, capacity_seed=capacity_seed
+    )
+    provenance = infer_graph_provenance(graph)
     changed = False
+    first_error: str | None = None
     new_modules: list[GraphModule] = []
     for module in graph.modules:
         nodes_by_output = {
@@ -8249,24 +9725,39 @@ def _rewrite_paged_attention_intrinsics(graph: GraphProgram, *, intrinsic: str) 
         }
         new_nodes: list[GraphNode] = []
         for node in module.nodes:
-            rewritten = _maybe_rewrite_node_to_paged_attention(
-                node,
-                intrinsic=intrinsic,
-                module=module,
-                modules_by_name=modules_by_name,
-                provenance=provenance,
-                nodes_by_output=nodes_by_output,
-            )
+            try:
+                rewritten = _maybe_rewrite_node_to_paged_attention(
+                    node,
+                    intrinsic=intrinsic,
+                    module=module,
+                    modules_by_name=modules_by_name,
+                    provenance=provenance,
+                    nodes_by_output=nodes_by_output,
+                    resolve_context=resolve_context,
+                    capacity_root=capacity_root,
+                )
+            except ValueError as exc:
+                # Collect instead of raising inline so the masking scan's
+                # model-level verdict still gets its turn below; the first
+                # site error is raised either way (loud, no fallback).
+                if first_error is None:
+                    first_error = str(exc)
+                rewritten = None
             if rewritten is None:
                 new_nodes.append(node)
             else:
                 changed = True
                 new_nodes.append(rewritten)
         new_modules.append(replace(module, nodes=tuple(new_nodes)))
+    if masking_error is not None and (changed or first_error is not None):
+        # The masking verdict is model-level; when the model both binds a
+        # rejected window and has paged attention sites, the masking
+        # problem is the primary diagnosis.
+        raise ValueError(masking_error)
+    if first_error is not None:
+        raise ValueError(first_error)
     if not changed:
         return graph
-    if masking_error is not None:
-        raise ValueError(masking_error)
     if masking_mode is None:
         raise ValueError(
             "paged attention sites were rewritten but no prefill masking mode was derived"
@@ -17327,6 +18818,22 @@ def optimize_graph_program(
         current = _refresh_graph_program_types(current)
         current = _alpha_rename_shadowed_type_dims(current)
         _validate_optimizer_graph(current, phase="initial_prune" if config.prune_to_main else "initial")
+    paged_capacity_seed = None
+    paged_intrinsic_seed = _PAGED_ATTENTION_INTRINSIC_BY_TARGET.get(backend_intrinsic_target)
+    if (
+        paged_intrinsic_seed is not None
+        and _backend_intrinsic_enabled(enabled_backend_intrinsics, paged_intrinsic_seed)
+    ):
+        # The declared mask capacity is a model-level fact that the
+        # optimizer's inlining erases (``Masking.mask_for_input``'s body is
+        # the identity, so its capacity actual disappears with the call).
+        # Seed the vacuous-window proofs with the capacity root read from
+        # the input graph — a pure function of the input, not loop state.
+        seed_modules_by_name = {module.name: module for module in current.modules}
+        seed_context = _PagedResolveContext(modules_by_name=seed_modules_by_name)
+        _seed_mode, _seed_error, paged_capacity_seed = _scan_paged_prefill_masking(
+            current, seed_modules_by_name, seed_context
+        )
     for iteration in range(config.max_iterations):
         iteration_start = time.perf_counter() if debug_timings else 0.0
         with _graph_opt_timing(debug_timings, iteration=iteration, phase="alpha_rename_start", graph=current):
@@ -17511,7 +19018,9 @@ def optimize_graph_program(
         if paged_intrinsic is not None:
             _check_conflicting_paged_intrinsics(paged_intrinsic, enabled_backend_intrinsics)
             candidate = (
-                _rewrite_paged_attention_intrinsics(current, intrinsic=paged_intrinsic)
+                _rewrite_paged_attention_intrinsics(
+                    current, intrinsic=paged_intrinsic, capacity_seed=paged_capacity_seed
+                )
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, paged_intrinsic)
                 else current
             )
@@ -17557,6 +19066,16 @@ def optimize_graph_program(
                 candidate = _alpha_rename_shadowed_type_dims(candidate)
                 candidate = _sanitize_graph_constraints(candidate)
                 _validate_optimizer_graph(candidate, phase="torch_swiglu_ffn_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_torch_gelu_ffn_intrinsics(current)
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_gelu_ffn")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_gelu_ffn_intrinsics")
                 current = candidate
             candidate = (
                 _rewrite_torch_expert_swiglu_ffn_intrinsics(current)
@@ -17628,6 +19147,66 @@ def optimize_graph_program(
                 candidate = _sanitize_graph_constraints(candidate)
                 _validate_optimizer_graph(candidate, phase="torch_rmsnorm_scaled_intrinsics")
                 current = candidate
+            candidate = (
+                _rewrite_rmsnorm_noscale_module_calls(current, op_name="__torch_rmsnorm_noscale")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_rmsnorm_noscale")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_rmsnorm_noscale_module_calls")
+                current = candidate
+            candidate = (
+                _rewrite_add_rmsnorm_noscale_intrinsics(current, rmsnorm_op="__torch_rmsnorm_noscale", fused_op="__torch_add_rmsnorm_noscale")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_add_rmsnorm_noscale")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_add_rmsnorm_noscale_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_swiglu_activation_intrinsics(current, op_name="__torch_swiglu_activation")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_swiglu_activation")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_swiglu_activation_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_split_swiglu_intrinsics(current, swiglu_op="__torch_swiglu_activation", fused_op="__torch_split_swiglu")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_split_swiglu")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_split_swiglu_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_sigmoid_gated_mul_intrinsics(current, op_name="__torch_sigmoid_gated_mul")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_sigmoid_gated_mul")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_sigmoid_gated_mul_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_sigmoid_gated_merge_intrinsics(current, sigmoid_op="__torch_sigmoid_gated_mul", fused_op="__torch_sigmoid_gated_merge")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_sigmoid_gated_merge")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="torch_sigmoid_gated_merge_intrinsics")
+                current = candidate
         if backend_intrinsic_target == "codegen2-tinygrad":
             candidate = (
                 _rewrite_backend_sdpa_intrinsics(current, op_name="__tinygrad_sdpa")
@@ -17645,6 +19224,17 @@ def optimize_graph_program(
                     _validate_optimizer_graph(candidate, phase="tinygrad_gqa_repeat_elimination")
                 current = candidate
         if backend_intrinsic_target == "codegen2-mlx":
+            # Before __mlx_sdpa, which would keep the dense mask of the same calls.
+            candidate = (
+                _rewrite_mlx_sdpa_band_intrinsics(current)
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__mlx_sdpa_band")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="mlx_sdpa_band_intrinsics")
+                current = candidate
             candidate = (
                 _rewrite_backend_sdpa_intrinsics(current, op_name="__mlx_sdpa")
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__mlx_sdpa")
@@ -17671,7 +19261,9 @@ def optimize_graph_program(
                 _validate_optimizer_graph(candidate, phase="mlx_rope_intrinsics")
                 current = candidate
             candidate = (
-                _rewrite_mlx_rmsnorm_scaled_intrinsics(current)
+                _rewrite_mlx_rmsnorm_scaled_intrinsics(
+                    current, dead_temp_elimination=config.dead_temp_elimination,
+                )
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__mlx_rmsnorm_scaled")
                 else current
             )
@@ -17910,6 +19502,16 @@ def optimize_graph_program(
                     _validate_optimizer_graph(candidate, phase="triton_gqa_repeat_elimination")
                 current = candidate
             candidate = (
+                _rewrite_torch_gelu_ffn_intrinsics(current)
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__torch_gelu_ffn")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_gelu_ffn_intrinsics")
+                current = candidate
+            candidate = (
                 _rewrite_triton_rmsnorm_scaled_intrinsics(current)
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_rmsnorm_scaled")
                 else current
@@ -17930,6 +19532,26 @@ def optimize_graph_program(
                 _validate_optimizer_graph(candidate, phase="triton_rmsnorm_noscale_intrinsics")
                 current = candidate
             candidate = (
+                _rewrite_rmsnorm_noscale_module_calls(current, op_name="__triton_rmsnorm_noscale")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_rmsnorm_noscale")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_rmsnorm_noscale_module_calls")
+                current = candidate
+            candidate = (
+                _rewrite_add_rmsnorm_noscale_intrinsics(current, rmsnorm_op="__triton_rmsnorm_noscale", fused_op="__triton_add_rmsnorm_noscale")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_add_rmsnorm_noscale")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_add_rmsnorm_noscale_intrinsics")
+                current = candidate
+            candidate = (
                 _rewrite_triton_rmsnorm_unit_offset_scaled_intrinsics(current)
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_rmsnorm_unit_offset_scaled")
                 else current
@@ -17938,6 +19560,16 @@ def optimize_graph_program(
                 candidate = _alpha_rename_shadowed_type_dims(candidate)
                 candidate = _sanitize_graph_constraints(candidate)
                 _validate_optimizer_graph(candidate, phase="triton_rmsnorm_unit_offset_scaled_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_triton_layernorm_intrinsics(current)
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_layernorm")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_layernorm_intrinsics")
                 current = candidate
             candidate = (
                 _rewrite_triton_geglu_tanh_activation_intrinsics(current)
@@ -17967,7 +19599,7 @@ def optimize_graph_program(
                 _validate_optimizer_graph(candidate, phase="triton_selected_expert_intrinsics")
                 current = candidate
             candidate = (
-                _rewrite_triton_swiglu_activation_intrinsics(current)
+                _rewrite_swiglu_activation_intrinsics(current, op_name="__triton_swiglu_activation")
                 if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_swiglu_activation")
                 else current
             )
@@ -17975,6 +19607,36 @@ def optimize_graph_program(
                 candidate = _alpha_rename_shadowed_type_dims(candidate)
                 candidate = _sanitize_graph_constraints(candidate)
                 _validate_optimizer_graph(candidate, phase="triton_swiglu_activation_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_split_swiglu_intrinsics(current, swiglu_op="__triton_swiglu_activation", fused_op="__triton_split_swiglu")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_split_swiglu")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_split_swiglu_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_sigmoid_gated_mul_intrinsics(current, op_name="__triton_sigmoid_gated_mul")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_sigmoid_gated_mul")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_sigmoid_gated_mul_intrinsics")
+                current = candidate
+            candidate = (
+                _rewrite_sigmoid_gated_merge_intrinsics(current, sigmoid_op="__triton_sigmoid_gated_mul", fused_op="__triton_sigmoid_gated_merge")
+                if _backend_intrinsic_enabled(enabled_backend_intrinsics, "__triton_sigmoid_gated_merge")
+                else current
+            )
+            if candidate != current:
+                candidate = _alpha_rename_shadowed_type_dims(candidate)
+                candidate = _sanitize_graph_constraints(candidate)
+                _validate_optimizer_graph(candidate, phase="triton_sigmoid_gated_merge_intrinsics")
                 current = candidate
         if backend_intrinsic_target == "codegen2-vllm":
             candidate = (
