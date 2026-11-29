@@ -40,6 +40,14 @@ Triton norm kernel rejected bf16 (`supports float16/float32; got torch.bfloat16`
 it confirmed the fp16 path was the promoted one and that bf16 needed its own
 kernel pass — do not widen such checks silently, read them as data.
 
+**Precision is a regime lever, not a constant win.** fp16 halves weight bytes
+and paid ~20% on memory-bound decode — but did nothing for the batched encoder
+forward (privacy-filter classify: fp16 within ±10% of f32, see
+`log/encoder-ettin-compare-20261129.md`), which is eager and GEMM-shaped at
+those sequence lengths. Before promising a precision win, ask which side of
+the compute/bandwidth line the workload sits on; a one-leg A/B answers it
+cheaply.
+
 ## Where batching changes the answer
 
 - Batch-1 (solo): latency regime; llama.cpp-style engines win here today.

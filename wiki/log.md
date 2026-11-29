@@ -615,6 +615,12 @@ Local suite 115/115.
 - Regime lesson: the climb was host-dispatch → CUDA graphs → fusion →
   precision, each fix revealing the next constraint; written up as the regime
   ladder + CUDA-graph capture mechanics in [decode latency regimes](decode-latency-regimes.md).
+- Same-day addendum: the non-decoder families under the same probes —
+  privacy-filter (encoder engine, classify sweep) saturates ~10k tok/s from
+  c16 with fp16 ≈ f32 (eager GEMM-shaped forward: precision is not a lever
+  there), ettin-decoder stays the honest band reject on the fleet path and
+  serves ~44 tok/s on the session engine. Tables + reasoning:
+  `log/encoder-ettin-compare-20261129.md` (node).
 - Follow-ups: qwen f32 solo gap (327 vs 434 — profiler attribution on the
   fused stack), fp16 promotion path for half-precision serving defaults,
   loop/MoE family support in ours' serving program (the 64 lost matrix rows).
