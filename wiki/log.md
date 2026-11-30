@@ -628,6 +628,64 @@ Local suite 115/115.
   validated); numbers apply to RTX PRO 6000 + these two models only.
   Last confirmed: 2026-11-29.
 
+## 2026-11-30 — serving emission coverage 14 → 45 (Objective 1)
+
+Raised the 280-model paged serving-emission matrix from 14 PASS to 45 PASS with
+two typed-graph fixes (commit `57a533a`), zero regressions, and gated the new
+path end-to-end.
+
+- Methodology correction first: the earlier "78 vs 14" comparison was
+  apples-to-oranges — 78 was a *compile-stage* matrix (optimize only), 14 was
+  the *emission-stage* matrix (optimize + serving transform). Re-measured on
+  the same tree: node Fix A+B emission = 14, merged emission = 14, i.e. the
+  merge cost nothing on this axis and Objective 1 was coverage extension, not
+  regression repair.
+- Fix 1, `Attention.mask_to_additive_for_input`
+  (`synapse/builtins/Attention.axon`): `Tensor.where` unifies operand dims at
+  the definition level, so the `[B,1,Q,K]` keep mask fused the symbolic head
+  dims `HM` and `heads` into one; the flattened builtin signature then claimed
+  output `[B,HM,Q,K]`, and the optimizer's type refresh recomputed the call
+  site as `[B,1,...]`, crashing `initial_prune` on 19 families. Fix: expand
+  the condition to `[B,heads,Q,K]` with `Tensor.expand` before the `where`,
+  so all three operands share `heads` and the declared signature survives.
+  Runtime semantics unchanged (a `[B,1,...]` mask still broadcasts through
+  expand). The 8 gemma-2/3 models this un-masked turned out to be *genuine*
+  sliding-window honest rejects (BAND/NOPAGED), previously hidden behind the
+  prune crash.
+- Fix 2, inlined-block serving transform
+  (`synapse/axon/codegen2_common/serving.py`): when the paged block is
+  inlined into the loop step (block module no longer a separate callee), the
+  step's weight paths keep `{i}` loop-index templates, but
+  `_drop_unused_formals` did not count path-template placeholders as uses and
+  dropped the loop-index formal; and the paged sites inside the step never
+  got a layer index. Fix: `_used_formal_names` counts `GraphPath`
+  `{placeholder}` templates as formal uses; `_transform_loop_step` gained
+  `paged_intrinsic=` and appends the loop-variable `GraphValueRef` directly
+  to inlined paged sites (no fresh `layer_idx` formal that no call would
+  bind). Unblocks pleias, llama2 named variants, mistral/Devstral/Ministral
+  (~24 more).
+- Matrix (node, `/tmp/matrix_emit_parallel.py`): before 14 PASS → after 45
+  PASS; 31 OTHER→PASS, 7 OTHER→BAND, 1 OTHER→NOPAGED, zero PASS→anything.
+- Validation: local graph-ir suites 208 passed; new pinning tests
+  `tests/test_serving_inlined_block.py` 3 passed; server/tests failure set
+  byte-identical before/after (11 pre-existing env failures; roundtrip suite
+  truncation also pre-existing, verified by stash diff). Node battery 229
+  passed + the new tests.
+- Parity gates (greedy, 4 prompts × 96 tok, exact match graph vs
+  `--enforce-eager`, f32 fleet + ladder flags, GPU shared with a co-tenant
+  training job): Qwen2.5-0.5B PASS (re-gate after the Attention change —
+  the builtin is used by 224 artifacts), Llama-3.2-1B PASS, and
+  **Pleias-Pico PASS — the first end-to-end serve of the inlined-block
+  path**, checkpoint freshly downloaded for the purpose.
+- Remaining actionable classes unchanged by these fixes: multi-position_ids
+  (14), loop-assumption "exactly one layer loop" (9), first-output-ref (3),
+  nopaged (7), plus HRM nested loops and two singletons; ~182 of the 266
+  failures are honest rejects (encoder/mixed-encoder/banded families a
+  causal paged decode profile cannot serve). Census lives in
+  [serving emission coverage](serving-emission-coverage.md).
+- Confidence: high (matrix before/after on the same harness, three parity
+  gates, both test batteries). Last confirmed: 2026-11-30.
+
 # Agent run log
 
 Links under `log/` refer to local, Git-ignored evidence. Topic pages keep the checked-in
