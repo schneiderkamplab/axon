@@ -179,10 +179,21 @@ def test_serving_artifact_contract(paged_program) -> None:
     model_cls = namespace["GeneratedAxonModel"]
 
     # A shrunk vocab plus fake weights keeps the compute_logits call testable
-    # without the 151936x1024 embedding matrix; symbols resolve from the
-    # runtime config, so only vocab_size changes. generic-qwen3 defaults
-    # tie_word_embeddings=false, so the head reads a separate lm_head.weight.
-    small_config = {**config, "vocab_size": 64}
+    # without the 151936x1024 embedding matrix. The head geometry is pinned
+    # EXPLICITLY: the artifact resolves dims from the runtime config with the
+    # axon defaults (40 heads) only as fallback, and _compile_graph_program
+    # merges the repo's default checkpoint config when models/qwen3 exists —
+    # an environment difference we must not leak into this pin. 16/8/128
+    # (qwen3-0.6B geometry) is asserted to prove runtime config drives the
+    # paged module. generic-qwen3 defaults tie_word_embeddings=false, so the
+    # head reads a separate lm_head.weight.
+    small_config = {
+        **config,
+        "vocab_size": 64,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+    }
     model = model_cls(
         {
             "model.embed_tokens.weight": torch.zeros(64, 1024),
@@ -198,11 +209,11 @@ def test_serving_artifact_contract(paged_program) -> None:
     assert paged == {
         "_paged_attn_0": model._paged_attn_0,
     }
-    # 40/8/128 are generic-qwen3.axon's declared defaults
-    # (num_attention_heads/num_key_value_heads/head_dim); the small_config
-    # above only changes vocab_size, so the resolved head dims are unchanged.
+    # 16/8/128 comes from the explicit runtime config above (not the axon's
+    # 40-head default, and not whatever models/qwen3 happens to hold in this
+    # checkout) — the pin is that runtime config drives the paged module.
     assert (model._paged_attn_0.num_heads, model._paged_attn_0.num_kv_heads, model._paged_attn_0.head_dim) == (
-        40,
+        16,
         8,
         128,
     )

@@ -32,6 +32,12 @@ class MockTokenizer:
     def decode(self, ids) -> str:  # noqa: ANN001
         return "".join(self.alphabet[i] for i in ids)
 
+    def convert_ids_to_tokens(self, ids) -> list[str]:  # noqa: ANN001
+        # Lowercase letters are printable ASCII, which the detokenizer's
+        # byte-level char→byte map passes through unchanged, so the
+        # detokenizer reproduces decode()'s letters.
+        return [self.alphabet[int(i)] for i in ids]
+
 
 def make_session(**kwargs) -> FleetSession:
     model = MockContextModel(vocab=VOCAB)

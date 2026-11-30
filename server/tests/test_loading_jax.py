@@ -63,6 +63,13 @@ def test_jax_loader_default_spec_is_implemented_only() -> None:
     assert enabled <= _JAX_IMPLEMENTED_INTRINSICS
 
 
+def _checkpoint_has_weights() -> bool:
+    """The qwen3 HF checkpoint is optional repo content (config.json only in
+    some checkouts); the load tests skip without real weights."""
+    return QWEN3_CHECKPOINT.exists() and any(QWEN3_CHECKPOINT.glob("*.safetensors"))
+
+
+@pytest.mark.skipif(not _checkpoint_has_weights(), reason="models/qwen3 checkpoint weights not present")
 def test_jax_loader_loads_qwen3_and_forwards() -> None:
     pytest.importorskip("jax")
     import numpy as np
@@ -81,6 +88,7 @@ def test_jax_loader_loads_qwen3_and_forwards() -> None:
     assert len(kv) > 0  # per-layer cache entries
 
 
+@pytest.mark.skipif(not _checkpoint_has_weights(), reason="models/qwen3 checkpoint weights not present")
 def test_session_runs_over_jax_backend() -> None:
     """The Session decode loop is backend-agnostic: it drives the JAX adapter
     exactly like the torch/MLX adapters (the agnosticism proof)."""
