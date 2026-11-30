@@ -36,9 +36,11 @@ from ..graph_ir import (
     GraphModule,
     GraphNode,
     GraphOperand,
+    GraphPath,
     GraphProgram,
     GraphValue,
     GraphValueRef,
+    graph_path_template_names,
     validate_graph_program,
 )
 from ..graph_ir.optimize import _sanitize_graph_constraints
@@ -134,6 +136,12 @@ def _used_formal_names(module: GraphModule) -> set[str]:
     for node in module.nodes:
         for operand in (*node.inputs, *node.attrs.values()):
             used.update(_operand_value_ref_names(operand))
+            # A path operand's {placeholder} templates resolve against the
+            # module scope at validation time, so a placeholder is a use of
+            # that value even though the operand is not a value ref (the
+            # inlined-block shape keeps loop-index path templates alive).
+            if isinstance(operand, GraphPath):
+                used.update(graph_path_template_names(operand))
     for operand in module.outputs:
         used.update(_operand_value_ref_names(operand))
     return used
@@ -312,8 +320,15 @@ def _transform_loop_step(
     block_new_formal_names: dict[str, tuple[str, ...]],
     block_kept_output_positions: dict[str, tuple[int, ...]],
     var_name: str,
+    paged_intrinsic: str = "__torch_paged_attention",
 ) -> GraphModule:
-    """Strip cache threading from the loop step; thread the loop index."""
+    """Strip cache threading from the loop step; thread the loop index.
+
+    When the paged block was inlined into the loop step (the block module no
+    longer exists as a separate callee), the step's own paged sites take the
+    layer index directly from the loop variable instead of a call-bound
+    ``layer_idx`` formal.
+    """
     layer_idx_operand = GraphValueRef(name=var_name, type_expr=TypeInt())
     new_nodes: list[GraphNode] = []
     for node in module.nodes:
@@ -325,6 +340,16 @@ def _transform_loop_step(
                     new_formal_names=block_new_formal_names[node.op.name],
                     layer_idx_operand=layer_idx_operand,
                     kept_output_positions=block_kept_output_positions[node.op.name],
+                )
+            )
+            continue
+        if node.op.name == paged_intrinsic:
+            # Inlined paged site: the loop variable is in scope here, so bind
+            # the layer index directly rather than through a fresh formal.
+            new_nodes.append(
+                dc_replace(
+                    node,
+                    inputs=(*node.inputs, layer_idx_operand),
                 )
             )
             continue

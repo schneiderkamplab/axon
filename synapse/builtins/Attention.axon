@@ -69,7 +69,14 @@ mask_to_additive ref keep = Tensor.where keep (Tensor.zeros_like ref) (Tensor.mi
 mask_to_additive_for_input :: Tensor[B,Q] -> Tensor[B,HM,Q,K] -> Dim -> ?String -> Tensor[B,heads,Q,K]
 mask_to_additive_for_input ref keep heads ?dtype="float32" = do
   zero <- Tensor.zeros ref shape=[B, heads, Q, K] dtype=dtype
-  return Tensor.where keep zero (Tensor.min_like zero)
+  -- Expand the condition explicitly: `where` unifies operand dims at the
+  -- definition level, which fused the symbolic head dims HM and heads into
+  -- one and made the flattened signature claim the output has the mask's
+  -- head dim. With the condition expanded first, all three operands share
+  -- `heads` and the declared return type survives lowering intact (a
+  -- [B,1,Q,K] keep mask still broadcasts through expand at runtime).
+  keep_full <- Tensor.expand keep shape=[B, heads, Q, K]
+  return Tensor.where keep_full zero (Tensor.min_like zero)
 
 
 attention :: Tensor[B,H,Q,HD] -> Tensor[B,H,K,HD] -> Tensor[B,H,K,VD] -> Tensor[B,HM,Q,K] -> ?Tensor[..RB] -> ?Float -> ?Tensor[B,H,Q,1] -> ?Float -> ?Bool -> ?Bool -> Tensor[B,H,Q,VD]
