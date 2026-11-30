@@ -130,35 +130,39 @@ def test_serving_transform_shape(paged_program) -> None:
             assert not node.op.name.startswith("Cache."), (module.name, node.op.name)
             assert node.op.name != "Attention.attention", (module.name, node.op.name)
 
-    # Block: layer index threaded into formals and the paged site.
+    # Block: layer index threaded into formals and the paged site. m_prev is
+    # the residual carry consumed by the fused block-boundary add+rmsnorm
+    # (the block both takes and returns the residual stream).
     assert [formal.name for formal in block.inputs] == [
         "__scope",
         "x",
+        "m_prev",
         "rope_sin",
         "rope_cos",
         "layer_idx",
     ]
-    assert len(block.outputs) == 1
+    assert len(block.outputs) == 2
     paged_nodes = [node for node in block.nodes if node.op.name == "__torch_paged_attention"]
     assert len(paged_nodes) == 1
     paged_node = paged_nodes[0]
     assert len(paged_node.inputs) == 4
     assert paged_node.inputs[3].name == "layer_idx"
 
-    # Step: one output, block call passes the loop index last.
-    assert len(step.outputs) == 1
+    # Step: one residual pair out (x, m), block call passes the loop index last.
+    assert [output.name for output in step.outputs] == ["x__g1", "m__g1"]
     block_calls = [node for node in step.nodes if node.op.name == "qwen3_block"]
     assert len(block_calls) == 1
-    assert len(block_calls[0].inputs) == 5
+    assert len(block_calls[0].inputs) == 6
     assert block_calls[0].inputs[-1].name == "i"
 
     # Loop rebuilt for the stripped step signature.
     repeat = next(node for node in main.nodes if node.op.name == "core.repeat")
     attrs = {key: value.value for key, value in repeat.attrs.items()}
     assert attrs["arg_count"] == len(step.inputs)
-    assert attrs["carry_count"] == 1
+    assert attrs["carry_count"] == 2
     assert attrs["carry_0"] == "x"
-    assert len(repeat.outputs) == 1
+    assert attrs["carry_1"] == "m_prev"
+    assert len(repeat.outputs) == 2
 
     # Head module split out for compute_logits.
     assert [formal.name for formal in head.inputs] == ["x__g2"]
@@ -174,12 +178,16 @@ def test_serving_artifact_contract(paged_program) -> None:
     exec(compile(source, "<serving-artifact>", "exec"), namespace)  # noqa: S102
     model_cls = namespace["GeneratedAxonModel"]
 
-    # A shrunk vocab plus a fake tied weight keeps the compute_logits call
-    # testable without the 151936x1024 embedding matrix; symbols resolve from
-    # the runtime config, so only vocab_size changes.
+    # A shrunk vocab plus fake weights keeps the compute_logits call testable
+    # without the 151936x1024 embedding matrix; symbols resolve from the
+    # runtime config, so only vocab_size changes. generic-qwen3 defaults
+    # tie_word_embeddings=false, so the head reads a separate lm_head.weight.
     small_config = {**config, "vocab_size": 64}
     model = model_cls(
-        {"model.embed_tokens.weight": torch.zeros(64, 1024)},
+        {
+            "model.embed_tokens.weight": torch.zeros(64, 1024),
+            "lm_head.weight": torch.zeros(64, 1024),
+        },
         small_config,
     )
     paged = {
@@ -190,8 +198,11 @@ def test_serving_artifact_contract(paged_program) -> None:
     assert paged == {
         "_paged_attn_0": model._paged_attn_0,
     }
+    # 40/8/128 are generic-qwen3.axon's declared defaults
+    # (num_attention_heads/num_key_value_heads/head_dim); the small_config
+    # above only changes vocab_size, so the resolved head dims are unchanged.
     assert (model._paged_attn_0.num_heads, model._paged_attn_0.num_kv_heads, model._paged_attn_0.head_dim) == (
-        16,
+        40,
         8,
         128,
     )
