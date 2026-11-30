@@ -55,6 +55,11 @@ class FakeTokenizer:
     def decode(self, ids: list[int]) -> str:
         return "".join(chr(65 + int(i)) for i in ids)
 
+    def convert_ids_to_tokens(self, ids: list[int]) -> list[str]:
+        # Printable ASCII maps to itself in the byte-level alphabet, so the
+        # detokenizer's char→byte map reproduces decode()'s letters.
+        return [chr(65 + int(i)) for i in ids]
+
 
 @pytest.fixture()
 def patched_mx(monkeypatch: pytest.MonkeyPatch):

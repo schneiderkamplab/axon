@@ -34,6 +34,15 @@ def test_jax_loader_rejects_unimplemented_intrinsics() -> None:
         load_jax_model(
             QWEN3_AXON,
             checkpoint_dir=QWEN3_CHECKPOINT,
+            backend_intrinsics="codegen2-jax:__jax_splash_attention",
+        )
+    # Implemented intrinsic under the wrong profile: the paged kernel is
+    # paired with the serving profile in both directions (never injected
+    # implicitly into the inference profile).
+    with pytest.raises(ValueError, match="paired opt-in"):
+        load_jax_model(
+            QWEN3_AXON,
+            checkpoint_dir=QWEN3_CHECKPOINT,
             backend_intrinsics="codegen2-jax:__jax_paged_attention",
         )
     # Wrong backend target.
