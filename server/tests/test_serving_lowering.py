@@ -107,7 +107,9 @@ def test_serving_transform_shape(paged_program) -> None:
     from synapse.axon.codegen2_common.serving import lower_graph_for_serving
 
     graph, _ = paged_program
-    new_graph, meta = lower_graph_for_serving(graph)
+    new_graph, meta = lower_graph_for_serving(
+        graph, paged_intrinsic="__torch_paged_attention"
+    )
 
     assert meta["head_module"] == "qwen3__serving_head"
     assert meta["paged_site_count"] == 1

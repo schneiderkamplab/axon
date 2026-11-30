@@ -320,7 +320,7 @@ def _transform_loop_step(
     block_new_formal_names: dict[str, tuple[str, ...]],
     block_kept_output_positions: dict[str, tuple[int, ...]],
     var_name: str,
-    paged_intrinsic: str = "__torch_paged_attention",
+    paged_intrinsic: str,
 ) -> GraphModule:
     """Strip cache threading from the loop step; thread the loop index.
 
@@ -604,14 +604,16 @@ def _value_ref_type_in_module(module: GraphModule, name: str) -> Any:
 
 
 def lower_graph_for_serving(
-    program: GraphProgram, *, paged_intrinsic: str = "__torch_paged_attention"
+    program: GraphProgram, *, paged_intrinsic: str
 ) -> tuple[GraphProgram, dict[str, Any]]:
     """Lower an optimized graph to the serving-profile artifact shape.
 
     ``paged_intrinsic`` names the backend's opt-in paged-attention primitive
-    the optimizer rewrote the attention sites to. Returns the transformed
-    program plus metadata; ``head_module`` names the module the emitter turns
-    into ``compute_logits``.
+    the optimizer rewrote the attention sites to; each backend's emitter must
+    pass its own intrinsic explicitly (there is deliberately no default — the
+    backend dispatches its paged primitive, this transform only restructures
+    around it). Returns the transformed program plus metadata; ``head_module``
+    names the module the emitter turns into ``compute_logits``.
     """
     modules_by_name = {module.name: module for module in program.modules}
     main = modules_by_name[program.main_module]
@@ -650,6 +652,7 @@ def lower_graph_for_serving(
         block_new_formal_names=block_new_formal_names,
         block_kept_output_positions=block_kept_output_positions,
         var_name=var_name,
+        paged_intrinsic=paged_intrinsic,
     )
     new_step_formal_names = tuple(formal.name for formal in new_step.inputs)
     new_repeat = _rebuild_layer_repeat(

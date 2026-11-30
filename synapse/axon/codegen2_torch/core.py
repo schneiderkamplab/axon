@@ -7218,7 +7218,9 @@ def emit_model_code_from_graph_ir(
         )
     serving_head_module: str | None = None
     if emit_profile == "serving":
-        program, serving_meta = lower_graph_for_serving(program)
+        program, serving_meta = lower_graph_for_serving(
+            program, paged_intrinsic="__torch_paged_attention"
+        )
         serving_head_module = serving_meta[SERVING_HEAD_META_KEY]
     emitter = _DirectTorchEmitter(
         program=program,

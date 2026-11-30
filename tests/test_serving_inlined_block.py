@@ -53,7 +53,9 @@ def _emit_serving(axon_relative: str) -> None:
     optimized = optimize_graph_program(
         graph, config=GraphOptimizeConfig(backend_intrinsics=TORCH_PAGED_INTRINSICS)
     )
-    program, meta = lower_graph_for_serving(optimized)
+    program, meta = lower_graph_for_serving(
+        optimized, paged_intrinsic=TORCH_PAGED_INTRINSICS.split(":", 1)[1]
+    )
     assert meta["paged_site_count"] >= 1
     step_names = [name for name in program.modules[0].name.split()]  # touch attribute
     assert step_names is not None
