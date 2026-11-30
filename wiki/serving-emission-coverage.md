@@ -58,6 +58,25 @@ Actionable transform blockers (~84) — serving-transform work can lift them:
    coverage; a failure-class census is only trustworthy when each row fails
    for its *own* reason.
 
+## Backend scope (all backends, per user policy)
+
+The matrix numbers above measure the **torch** paged profile — the only
+serving profile in the tree today (jax has no serving profile yet; mlx has a
+separate serving path by design). The fixes themselves are backend-neutral by
+construction and must stay that way:
+
+- `Attention.mask_to_additive_for_input` is a shared builtin (used by 224
+  artifacts across every backend's artifacts).
+- The inlined-block fixes live in `codegen2_common/serving.py` — the serving
+  transform shared by all codegen2 backends, not a torch layer.
+- Remaining blocker classes (multi-position_ids, loop-assumption,
+  first-output-ref, nopaged, HRM nested loops) get fixed as typed graph-IR
+  structure rules in the same shared transform; per-backend kernels stay
+  behind the explicit opt-in intrinsic dispatch.
+- When a jax (or other) serving profile lands, it should reuse these
+  graph-level fixes and the emission matrix should be re-run **per profile**
+  so coverage is measured, not assumed.
+
 Fixes live in commit `57a533a` with pinning tests in
 `tests/test_serving_inlined_block.py`; run record in `wiki/log.md`
 (2026-11-30 entry). Parity gates for the changed builtin and the new
